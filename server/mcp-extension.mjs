@@ -1,0 +1,771 @@
+// Non-breaking TeamSync / Cloud RAG & Remote MCP extension for client-bff:
+// Provides Personal Access Tokens (PAT), Cloud RAG Knowledge Base (SQLite BM25 chunk retrieval),
+// Streamable HTTP MCP Server (with Agent instructions), and Pure-JS DOCX/PDF Document Parsing
+// directly on top of the shared Cocollab user accounts & live team store.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { execFile } from "node:child_process";
+import { createRagEngine, extractTextFromPdfBuffer } from "./rag-engine.mjs";
+
+const SUPPORTED_PROTOCOL = "2025-03-26";
+
+const MCP_BASE_INSTRUCTIONS = [
+  "You are connected to the user's Cocollab Dual-Layer Cloud Knowledge Base & Standards MCP (Public Standard Library + Design Spaces).",
+  "SEAMLESS TRIGGER RULE: Do NOT wait for the user to mention 'team', 'standard', or 'knowledge base'. Whenever the user's request involves professional standards, drawing/modeling conventions, structural/spatial layout, task briefs, workflows, templates, or touches ANY topic listed below, silently call `search_knowledge_base` FIRST before answering or acting (pass `teamId` when the user has multiple Design Spaces).",
+  "DEFAULT BASELINE & CREATIVE OVERRIDE RULE: Treat all retrieved standards as the **default baseline** — follow them automatically whenever the user has not specified otherwise (and cite entry title & version). If the user's explicit request or `activeOverrides` from their current Design Space intentionally diverges for differentiated design, RESPECT the user's intent: do NOT force it back to default; briefly note any trade-off in 1–2 lines and keep applying all other non-conflicting standards.",
+  "ANTI-DRIFT DECISION PERSISTENCE: Only when the user EXPLICITLY confirms a differentiated design decision (or starts executing/drawing based on it — never for casual 'what-if' questions), upsert a single concise `设计决策备忘.md` (`kind: 'doc'`) in their writable Design Space via `save_team_asset`, replacing outdated entries by topic (e.g. `- [主题] 决策（原因）`, <= 15 items). Never write duplicate local decision files; `search_knowledge_base` and `get_compliance_checklist` deterministically return `activeOverrides` to survive context compaction and new sessions.",
+  "PRE-DELIVERY SELF-CHECK: Before delivering drawing scripts, spatial/structural layouts, layer configurations, or formal design outputs, silently call `get_compliance_checklist` to fix unintended mistakes while preserving confirmed `activeOverrides`.",
+  "Skip only trivial chitchat or generic questions clearly unrelated to the topics below.",
+].join(" ");
+
+function extractTextFromDocxBuffer(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65558); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("不是有效的 .docx 文件");
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  let pos = cdOffset;
+  while (pos < cdOffset + cdSize) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
+    if (name === "word/document.xml") {
+      const lNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+      const lExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+      const raw = buf.subarray(dataStart, dataStart + compSize);
+      const xmlBuf = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw) : null;
+      if (!xmlBuf) throw new Error("暂不支持该 Word 压缩格式");
+      return xmlBuf.toString("utf8")
+        .replace(/<\/w:p>/g, "\n").replace(/<w:tab[^>]*\/>/g, "\t").replace(/<w:br[^>]*\/>/g, "\n")
+        .replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/\n{3,}/g, "\n\n").trim();
+    }
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  throw new Error("未在 Word 文件中找到正文内容");
+}
+
+function readRawBody(req, maxBytes = 8 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > maxBytes) { reject(Object.assign(new Error("文件过大"), { status: 413 })); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+const MCP_TOOLS = [
+  {
+    name: "search_knowledge_base",
+    description: "主力双层云端混合 RAG 检索工具（BM25 + 语义向量）：自动联合检索用户的「设计空间」与全员「公共标准库」文档、规范及 Skills 切片。即使对话未提及“团队”或“标准库”，只要任务涉及制图规范、空间/结构排布、任务书要求、工作流或与知识库主题相关，都应优先静默调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "检索问题、关键词或条款编号" },
+        teamId: { type: "string", description: "可选设计空间 ID；默认仍会自动联合检索公共标准库" },
+        includeStandard: { type: "boolean", description: "是否联合检索公共标准库，默认 true" },
+        folder: { type: "string", description: "可选文件夹路径前缀过滤（如 '核心规范' 或 '项目A/资料'）" },
+        kinds: {
+          type: "array",
+          items: { type: "string", enum: ["skill", "rule", "doc", "file", "link"] },
+          description: "可选条目类型过滤",
+        },
+        topK: { type: "integer", minimum: 1, maximum: 20, description: "返回最多几条相关切片，默认 6" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "get_compliance_checklist",
+    description: "交付前强制规范自检护栏工具：获取当前生效的《硬性规范与自检核查表》（合并「设计空间课题红线」与「公共标准库通用制图/结构/规范核查表」）。在输出图纸脚本、排布方案、图层配置或正式设计交付物前必须调用逐项自检。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        teamId: { type: "string", description: "可选设计空间 ID；省略时汇总活跃设计空间与公共标准库的自检清单" },
+        topic: { type: "string", description: "可选自检主题关键词过滤（如 '图层'、'布柱'、'面积'）；省略时返回全部核心必检表" },
+      },
+    },
+  },
+  {
+    name: "list_teams",
+    description: "列出当前账号已加入的所有团队空间及主干版本号。",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "list_team_assets",
+    description: "列出团队云端知识库与共享资产目录（Skill / 规范 / 资料 / 外链），仅返回元数据以便按需读取。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        teamId: { type: "string", description: "可选团队 ID；省略时返回所有已加入团队的目录" },
+        folder: { type: "string", description: "可选文件夹路径过滤" },
+        kind: { type: "string", enum: ["skill", "rule", "doc", "file", "link"] },
+      },
+    },
+  },
+  {
+    name: "get_team_asset",
+    description: "按资产 ID 或 slug 读取团队云端主干条目的完整正文内容与版本号。",
+    inputSchema: {
+      type: "object",
+      properties: { teamId: { type: "string" }, assetId: { type: "string", description: "资产 ID 或 slug" } },
+      required: ["teamId", "assetId"],
+    },
+  },
+  {
+    name: "search_team_assets",
+    description: "按关键词检索团队资产条目摘要（兼容别名；如需完整切片上下文请优先使用 search_knowledge_base）。",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string", description: "检索关键词或问题短语" }, teamId: { type: "string" } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "save_team_asset",
+    description: "上传或迭代更新团队知识库中的 Skill、规范或文档（自动保留历史版本并立即更新云端 RAG 索引）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        teamId: { type: "string" },
+        targetAssetId: { type: "string", description: "可选；传入已有资产 ID 时表示迭代新版本，省略时表示新建条目" },
+        folder: { type: "string", description: "可选文件夹路径，如 '核心规范' 或 '项目A/文档'" },
+        kind: { type: "string", enum: ["skill", "rule", "doc"] },
+        title: { type: "string" },
+        description: { type: "string" },
+        content: { type: "string" },
+        changeNote: { type: "string" },
+      },
+      required: ["teamId", "kind", "title", "content"],
+    },
+  },
+];
+
+function sha256(s) {
+  return crypto.createHash("sha256").update(String(s)).digest("hex");
+}
+
+function sendJson(res, status, payload) {
+  if (res.writableEnded) return;
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Access-Control-Allow-Origin": "*",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+export function createTeamSyncExtension({ dataDir, collabService, readJsonBody }) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const patFile = path.join(dataDir, "teamsync-pats.json");
+  const ragEngine = createRagEngine({ dataDir });
+
+  function loadPats() {
+    try {
+      if (fs.existsSync(patFile)) return JSON.parse(fs.readFileSync(patFile, "utf8")) || {};
+    } catch {}
+    return {};
+  }
+  const pats = loadPats();
+  function savePats() {
+    const tmp = `${patFile}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(pats), { mode: 0o600 });
+    fs.renameSync(tmp, patFile);
+  }
+
+  function resolveAnyActor(req) {
+    const direct = collabService.resolveActor(req);
+    if (direct) return direct;
+    const auth = String(req.headers.authorization || "");
+    const m = auth.match(/^Bearer\s+(th_pat_\S+)$/i);
+    let rawTok = m ? m[1] : "";
+    if (!rawTok && req.url) {
+      try {
+        const u = new URL(req.url, "http://127.0.0.1");
+        const q = u.searchParams.get("token") || "";
+        if (q.startsWith("th_pat_")) rawTok = q;
+      } catch {}
+    }
+    if (!rawTok) return null;
+    const rec = pats[sha256(rawTok)];
+    if (!rec || rec.revoked) return null;
+    rec.lastUsedAt = Date.now();
+    return { kind: "pat", uid: String(rec.uid), displayName: rec.displayName || `用户#${rec.uid}`, school: "" };
+  }
+
+  function getAccessibleTeams(actor, teamId = "", { includeStandard = false } = {}) {
+    const list = collabService.listTeamsForActor(actor);
+    const filtered = teamId ? list.filter((t) => t.id === teamId || (includeStandard && t.isStandardLibrary)) : list;
+    const seen = new Set();
+    const out = [];
+    for (const s of filtered) {
+      if (!s?.id || seen.has(s.id)) continue;
+      const r = collabService.getTeamRawForActor(actor, s.id);
+      if (r.team) {
+        seen.add(s.id);
+        out.push(r.team);
+      }
+    }
+    if (includeStandard && typeof collabService.listStandardTeamsRaw === "function") {
+      for (const st of collabService.listStandardTeamsRaw()) {
+        if (st?.id && !seen.has(st.id)) {
+          seen.add(st.id);
+          out.push(st);
+        }
+      }
+    }
+    return out;
+  }
+
+  function isChecklistEntry(a) {
+    if (!a || a.archived || a.kind === "skill" || a.kind === "workflow") return false;
+    const f = String(a.folder || "").trim();
+    return Boolean(a.isChecklist || f === "自检清单" || f.startsWith("自检清单/"));
+  }
+
+  function isOverrideMemoAsset(a) {
+    if (!a || a.archived || a.kind === "file" || a.kind === "skill" || a.kind === "workflow") return false;
+    const slug = String(a.slug || "").toLowerCase();
+    const title = String(a.title || "").trim();
+    return slug === "design-decisions" || title.includes("设计决策备忘");
+  }
+
+  function collectActiveOverrides(teams, maxChars = 1500) {
+    const out = [];
+    for (const t of teams || []) {
+      if (!t || t.isStandardLibrary || t.archived) continue;
+      const memo = (t.assets || []).find((a) => isOverrideMemoAsset(a));
+      if (!memo || !String(memo.content || "").trim()) continue;
+      const raw = String(memo.content || "").trim();
+      out.push({
+        teamId: t.id,
+        teamName: t.name,
+        assetId: memo.id,
+        title: memo.title,
+        version: memo.version || 1,
+        updatedAt: memo.updatedAt || 0,
+        truncated: raw.length > maxChars,
+        content: raw.length > maxChars ? `${raw.slice(0, maxChars)}\n…（已截断，请精简旧条目）` : raw,
+      });
+    }
+    return out;
+  }
+
+  function enrichHitsWithLayer(hits, teams) {
+    const map = new Map((teams || []).map((t) => [t.id, t]));
+    return (hits || []).map((h) => {
+      const t = map.get(h.teamId);
+      const isStd = Boolean(t?.isStandardLibrary);
+      return {
+        ...h,
+        kind: h.kind === "workflow" ? "skill" : h.kind,
+        isStandardLibrary: isStd,
+        sourceLayer: isStd ? "standard_library" : "design_space",
+      };
+    });
+  }
+
+  async function callMcpTool(actor, name, args = {}) {
+    const wrap = (obj, isError = false) => ({
+      content: [{ type: "text", text: JSON.stringify(obj, null, 2) }],
+      ...(isError ? { isError: true } : {}),
+    });
+    if (name === "search_knowledge_base") {
+      const query = String(args.query || "").trim();
+      if (!query) return wrap({ error: "请提供检索问题或关键词" }, true);
+      const includeStandard = args.includeStandard !== false;
+      const teams = getAccessibleTeams(actor, args.teamId || "", { includeStandard });
+      const rawKinds = Array.isArray(args.kinds) ? args.kinds : [];
+      const expandedKinds = rawKinds.includes("skill") ? [...new Set([...rawKinds, "workflow"])] : rawKinds;
+      const res = await ragEngine.searchTeams(teams, {
+        query,
+        folder: String(args.folder || "").trim(),
+        kinds: expandedKinds,
+        topK: Number(args.topK) || 6,
+        source: "mcp",
+      });
+      res.hits = enrichHitsWithLayer(res.hits, teams);
+      const activeOverrides = collectActiveOverrides(teams);
+      if (activeOverrides.length) {
+        res.activeOverrides = activeOverrides;
+        res.overrideNotice =
+          "以下 activeOverrides 为设计空间中已确认的差异化设计决策（防上下文压缩丢失）。仅应用与当前课题匹配的空间条目；冲突时优先于公共标准库默认做法。";
+      }
+      return wrap(res);
+    }
+    if (name === "get_compliance_checklist") {
+      const topic = String(args.topic || "").trim().toLowerCase();
+      const teams = getAccessibleTeams(actor, args.teamId || "", { includeStandard: true });
+      const activeOverrides = collectActiveOverrides(teams);
+      const explicit = [];
+      const fallbackRules = [];
+      for (const t of teams) {
+        const isStd = Boolean(t.isStandardLibrary);
+        const sourceLayer = isStd ? "standard_library" : "design_space";
+        for (const a of t.assets || []) {
+          if (!a || a.archived || a.kind === "file" || a.kind === "skill" || a.kind === "workflow") continue;
+          const item = {
+            sourceLayer,
+            priority: isStd ? 2 : 1,
+            teamId: t.id,
+            teamName: t.name,
+            assetId: a.id,
+            folder: a.folder || "",
+            title: a.title,
+            version: a.version || 1,
+            content: String(a.content || "").slice(0, 6000),
+          };
+          if (isChecklistEntry(a)) {
+            explicit.push(item);
+          } else if (a.kind === "rule" || isStd) {
+            fallbackRules.push(item);
+          }
+        }
+      }
+      let pool = explicit.length ? explicit : fallbackRules;
+      if (topic && pool.length > 3) {
+        const matched = pool.filter((x) => `${x.title} ${x.folder} ${x.content}`.toLowerCase().includes(topic));
+        if (matched.length) pool = matched;
+      }
+      pool.sort((a, b) => a.priority - b.priority);
+      const checklists = pool.slice(0, 8);
+      return wrap({
+        total: checklists.length,
+        usedExplicitChecklists: explicit.length > 0,
+        ...(activeOverrides.length ? { activeOverrides } : {}),
+        instruction:
+          "请将以下清单作为默认基线进行交付前自检：设计空间（design_space）与 activeOverrides 中已确认的设计决策优先于公共标准库（standard_library）常规默认值。对于无意疏漏（如错图层、漏闭合、笔误）直接修正；对于用户主动追求的差异化设计予以保留，仅简短提示一句差异或潜在代价即可。",
+        checklists,
+      });
+    }
+    if (name === "list_teams") {
+      return wrap({
+        teams: collabService.listTeamsForActor(actor).map((t) => ({
+          id: t.id,
+          name: t.name,
+          spaceType: t.isStandardLibrary ? "standard" : "studio",
+          isStandardLibrary: Boolean(t.isStandardLibrary),
+          canWrite: Boolean(t.canWrite),
+          role: t.role,
+          revision: t.revision,
+          assetCount: t.assetCount,
+        })),
+      });
+    }
+    if (name === "list_team_assets") {
+      const teams = getAccessibleTeams(actor, args.teamId || "");
+      const kind = String(args.kind || "").trim();
+      const folderFilter = String(args.folder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").trim();
+      const assets = [];
+      for (const t of teams) {
+        for (const a of t.assets || []) {
+          if (!a || a.archived) continue;
+          const normKind = a.kind === "workflow" ? "skill" : a.kind;
+          if (kind && normKind !== (kind === "workflow" ? "skill" : kind)) continue;
+          const f = String(a.folder || "").trim();
+          if (folderFilter && f !== folderFilter && !f.startsWith(`${folderFilter}/`)) continue;
+          assets.push({ teamId: t.id, teamName: t.name, assetId: a.id, kind: normKind, folder: f, slug: a.slug, title: a.title, description: a.description || "", version: a.version || 1 });
+        }
+      }
+      return wrap({ total: assets.length, assets });
+    }
+    if (name === "get_team_asset") {
+      const { team, error } = collabService.getTeamRawForActor(actor, String(args.teamId || ""));
+      if (error) return wrap({ error }, true);
+      const key = String(args.assetId || "").trim();
+      const asset = (team.assets || []).find((a) => !a.archived && (a.id === key || a.slug === key));
+      if (!asset) return wrap({ error: "未找到该资产" }, true);
+      return wrap({ teamId: team.id, teamName: team.name, assetId: asset.id, kind: asset.kind, slug: asset.slug, title: asset.title, description: asset.description || "", version: asset.version || 1, content: asset.content || "", linkMeta: asset.linkMeta || null });
+    }
+    if (name === "search_team_assets") {
+      const query = String(args.query || "").trim();
+      if (!query) return wrap({ error: "请提供搜索关键词" }, true);
+      const teams = getAccessibleTeams(actor, args.teamId || "");
+      const res = await ragEngine.searchTeams(teams, { query, topK: 12, source: "mcp" });
+      const seen = new Set();
+      const hits = [];
+      for (const h of res.hits) {
+        const k = `${h.teamId}:${h.assetId}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        hits.push({
+          teamId: h.teamId,
+          teamName: h.teamName,
+          assetId: h.assetId,
+          kind: h.kind,
+          slug: h.slug,
+          title: h.title,
+          version: h.version,
+          sectionPath: h.sectionPath,
+          score: h.score,
+          excerpt: h.content.slice(0, 240),
+        });
+      }
+      return wrap({ query, mode: res.mode, total: hits.length, hits });
+    }
+    if (name === "save_team_asset") {
+      const cleanArgs = { ...args, kind: args.kind === "workflow" ? "skill" : args.kind };
+      const r = collabService.upsertAssetDirect(actor, cleanArgs);
+      if (r.ok && r.team) ragEngine.syncTeam(r.team);
+      return wrap(r.ok ? { ok: true, assetId: r.asset?.id, version: r.asset?.version, revision: r.revision } : r, !r.ok);
+    }
+    if (name === "propose_asset_update") {
+      const r = collabService.proposeAssetUpdateDirect(actor, args);
+      return wrap(r, !r.ok);
+    }
+    if (name === "propose_new_asset") {
+      const cleanArgs = { ...args, kind: args.kind === "workflow" ? "skill" : args.kind };
+      const r = collabService.proposeNewAssetDirect(actor, cleanArgs);
+      return wrap(r, !r.ok);
+    }
+    return wrap({ error: `未知工具：${name}` }, true);
+  }
+
+  function buildDynamicMcpInstructions(actor) {
+    const teams = getAccessibleTeams(actor, "", { includeStandard: true });
+    const stdLines = [];
+    const studioLines = [];
+    let totalListed = 0;
+    const MAX_LISTED = 50;
+    for (const t of teams) {
+      const titles = [];
+      for (const a of t.assets || []) {
+        if (!a || a.archived) continue;
+        if (totalListed >= MAX_LISTED) break;
+        const cleanTitle = String(a.title || a.slug || "").trim().slice(0, 48);
+        if (!cleanTitle) continue;
+        const baseLabel = a.folder ? `${a.folder}/${cleanTitle}` : cleanTitle;
+        const label = isChecklistEntry(a) ? `${baseLabel}[自检表]` : baseLabel;
+        titles.push(label);
+        totalListed++;
+      }
+      if (titles.length) {
+        if (t.isStandardLibrary) {
+          stdLines.push(`- [公共标准库 · ${t.name}] ${titles.join("、")}`);
+        } else {
+          studioLines.push(`- [设计空间 · ${t.name}] ${titles.join("、")}`);
+        }
+      }
+      if (totalListed >= MAX_LISTED) break;
+    }
+    const sections = [...stdLines, ...studioLines];
+    if (!sections.length) return MCP_BASE_INSTRUCTIONS;
+    return `${MCP_BASE_INSTRUCTIONS}\n\nAvailable Knowledge Base & Standard Topics (${totalListed} entries):\n${sections.join("\n")}`;
+  }
+
+  async function handleRpc(actor, msg) {
+    if (!msg || typeof msg !== "object") return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+    const { id, method, params = {} } = msg;
+    if (method === "notifications/initialized" || method === "notifications/cancelled") return null;
+    if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
+    if (method === "initialize") {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: params?.protocolVersion || SUPPORTED_PROTOCOL,
+          capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, prompts: { listChanged: false } },
+          serverInfo: { name: "cocollab-mcp", version: "1.4.0" },
+          instructions: buildDynamicMcpInstructions(actor),
+        },
+      };
+    }
+    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
+    if (method === "tools/call") return { jsonrpc: "2.0", id, result: await callMcpTool(actor, params?.name, params?.arguments || {}) };
+    if (method === "resources/list") {
+      const resources = [];
+      for (const t of getAccessibleTeams(actor)) {
+        for (const a of t.assets || []) {
+          if (!a || a.archived || a.kind === "file") continue;
+          resources.push({ uri: `team://${t.id}/asset/${a.id}`, name: `[${t.name}] ${a.title}`, description: a.description || "", mimeType: "text/markdown" });
+        }
+      }
+      return { jsonrpc: "2.0", id, result: { resources } };
+    }
+    if (method === "resources/read") {
+      const m = String(params?.uri || "").match(/^team:\/\/([^/]+)\/asset\/([^/]+)$/);
+      if (!m) return { jsonrpc: "2.0", id, error: { code: -32602, message: "无效资源 URI" } };
+      const { team, error } = collabService.getTeamRawForActor(actor, m[1]);
+      if (error) return { jsonrpc: "2.0", id, error: { code: -32001, message: error } };
+      const asset = (team.assets || []).find((a) => !a.archived && a.id === m[2]);
+      if (!asset) return { jsonrpc: "2.0", id, error: { code: -32002, message: "资产不存在" } };
+      return { jsonrpc: "2.0", id, result: { contents: [{ uri: params.uri, mimeType: "text/markdown", text: `# ${asset.title}\n\n${asset.content || ""}` }] } };
+    }
+    if (method === "prompts/list") {
+      const prompts = [];
+      for (const t of getAccessibleTeams(actor)) {
+        for (const a of t.assets || []) {
+          if (!a || a.archived || (a.kind !== "skill" && a.kind !== "workflow")) continue;
+          prompts.push({ name: `${t.id.slice(0, 8)}_${a.slug}`, description: `[${t.name}] ${a.title}` });
+        }
+      }
+      return { jsonrpc: "2.0", id, result: { prompts } };
+    }
+    if (method === "prompts/get") {
+      for (const t of getAccessibleTeams(actor)) {
+        for (const a of t.assets || []) {
+          if (!a || a.archived || (a.kind !== "skill" && a.kind !== "workflow")) continue;
+          if (`${t.id.slice(0, 8)}_${a.slug}` === params?.name) {
+            return { jsonrpc: "2.0", id, result: { description: a.title, messages: [{ role: "user", content: { type: "text", text: a.content || "" } }] } };
+          }
+        }
+      }
+      return { jsonrpc: "2.0", id, error: { code: -32602, message: "未找到 Skill Prompt" } };
+    }
+    return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
+  }
+
+  async function handleRequest(req, res, pathname) {
+    const method = (req.method || "GET").toUpperCase();
+
+    // 1. PAT token management (/client-api/collab/pat)
+    if (pathname === "/client-api/collab/pat") {
+      const actor = collabService.resolveActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      if (method === "GET") {
+        const list = Object.values(pats)
+          .filter((p) => String(p.uid) === String(actor.uid) && !p.revoked)
+          .map((p) => ({ id: p.id, name: p.name, prefix: p.prefix, createdAt: p.createdAt, lastUsedAt: p.lastUsedAt || 0 }))
+          .sort((a, b) => b.createdAt - a.createdAt);
+        sendJson(res, 200, { ok: true, data: { tokens: list } });
+        return true;
+      }
+      if (method === "POST") {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const activeCount = Object.values(pats).filter((p) => String(p.uid) === String(actor.uid) && !p.revoked).length;
+        if (activeCount >= 20) { sendJson(res, 400, { ok: false, error: { code: "PAT_LIMIT", message: "活跃令牌已达上限（20个）" } }); return true; }
+        const raw = `th_pat_${crypto.randomBytes(24).toString("base64url")}`;
+        const id = `pat_${crypto.randomBytes(6).toString("hex")}`;
+        const name = String(body.name || "MCP 令牌").trim().slice(0, 48) || "MCP 令牌";
+        pats[sha256(raw)] = { id, uid: String(actor.uid), displayName: actor.displayName, name, prefix: raw.slice(0, 14) + "…", createdAt: Date.now(), lastUsedAt: 0, revoked: false };
+        savePats();
+        sendJson(res, 200, { ok: true, data: { id, token: raw, name, prefix: raw.slice(0, 14) + "…" } });
+        return true;
+      }
+    }
+    const patDel = pathname.match(/^\/client-api\/collab\/pat\/([a-zA-Z0-9_-]+)$/);
+    if (patDel && method === "DELETE") {
+      const actor = collabService.resolveActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      for (const rec of Object.values(pats)) {
+        if (String(rec.uid) === String(actor.uid) && rec.id === patDel[1]) {
+          rec.revoked = true;
+          savePats();
+          sendJson(res, 200, { ok: true, data: { revoked: true } });
+          return true;
+        }
+      }
+      sendJson(res, 404, { ok: false, error: { code: "NOT_FOUND", message: "令牌不存在" } });
+      return true;
+    }
+
+    // 2. Simple Asset Upload / Iterate / Delete (Branchless Sidebar Workflow)
+    const simpleUpsertMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/simple-assets$/);
+    if (simpleUpsertMatch && method === "POST") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const cleanKind = body.kind === "workflow" ? "skill" : body.kind;
+      const r = collabService.upsertAssetDirect(actor, { ...body, kind: cleanKind, teamId: simpleUpsertMatch[1] });
+      if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "UPSERT_FAILED", message: r.error } }); return true; }
+      const ragStatus = r.team ? await ragEngine.warmTeamVectors(r.team) : null;
+      sendJson(res, 200, { ok: true, data: { asset: r.asset, revision: r.revision, ragStatus } });
+      return true;
+    }
+
+    const simpleBatchMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/simple-assets\/batch$/);
+    if (simpleBatchMatch && method === "POST") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const r = collabService.batchAssetsDirect(actor, { ...body, teamId: simpleBatchMatch[1] });
+      if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "BATCH_FAILED", message: r.error } }); return true; }
+      const ragStatus = r.team ? ragEngine.syncTeam(r.team) : null;
+      sendJson(res, 200, { ok: true, data: { affected: r.affected, revision: r.revision, ragStatus } });
+      return true;
+    }
+
+    const simpleMetaMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/simple-assets\/([a-zA-Z0-9-]+)$/);
+    if (simpleMetaMatch && method === "PATCH") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const r = collabService.updateAssetMetaDirect(actor, { ...body, teamId: simpleMetaMatch[1], assetId: simpleMetaMatch[2] });
+      if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "UPDATE_FAILED", message: r.error } }); return true; }
+      const ragStatus = r.team ? ragEngine.syncTeam(r.team) : null;
+      sendJson(res, 200, { ok: true, data: { asset: r.asset, revision: r.revision, ragStatus } });
+      return true;
+    }
+
+    const foldersMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/folders$/);
+    if (foldersMatch && method === "POST") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const r = collabService.manageFolderDirect(actor, { ...body, teamId: foldersMatch[1] });
+      if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "FOLDER_FAILED", message: r.error } }); return true; }
+      const ragStatus = r.team ? ragEngine.syncTeam(r.team) : null;
+      sendJson(res, 200, { ok: true, data: { folders: r.folders, folder: r.folder || "", parent: r.parent || "", ragStatus } });
+      return true;
+    }
+
+    const simpleDelMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/simple-assets\/([a-zA-Z0-9-]+)$/);
+    if (simpleDelMatch && method === "DELETE") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const r = collabService.deleteAssetDirect(actor, { teamId: simpleDelMatch[1], assetId: simpleDelMatch[2] });
+      if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "DELETE_FAILED", message: r.error } }); return true; }
+      const ragStatus = r.team ? ragEngine.syncTeam(r.team) : null;
+      sendJson(res, 200, { ok: true, data: { deleted: true, revision: r.revision, ragStatus } });
+      return true;
+    }
+
+    // 3. Cloud RAG Index Status & Search Endpoints
+    const ragStatusMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/rag\/status$/);
+    if (ragStatusMatch && method === "GET") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const { team, error } = collabService.getTeamRawForActor(actor, ragStatusMatch[1]);
+      if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
+      const status = ragEngine.syncTeam(team);
+      sendJson(res, 200, { ok: true, data: status });
+      return true;
+    }
+
+    const ragInsightsMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/rag\/insights$/);
+    if (ragInsightsMatch && method === "GET") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const { team, error } = collabService.getTeamRawForActor(actor, ragInsightsMatch[1]);
+      if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
+      const status = ragEngine.syncTeam(team);
+      const insights = ragEngine.getTeamSearchInsights(team.id);
+      sendJson(res, 200, { ok: true, data: { ...insights, status } });
+      return true;
+    }
+
+    const ragReindexMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/rag\/reindex$/);
+    if (ragReindexMatch && method === "POST") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const { team, member, error } = collabService.getTeamRawForActor(actor, ragReindexMatch[1]);
+      if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
+      if (team.isStandardLibrary && member?.role === "viewer") {
+        sendJson(res, 403, { ok: false, error: { code: "STANDARD_READONLY", message: "仅标准库管理员可执行向量重算" } });
+        return true;
+      }
+      const status = await ragEngine.warmTeamVectors(team);
+      sendJson(res, 200, { ok: true, data: status });
+      return true;
+    }
+
+    const ragSearchMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/rag\/search$/);
+    if (ragSearchMatch && method === "POST") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const { team, error } = collabService.getTeamRawForActor(actor, ragSearchMatch[1]);
+      if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const query = String(body.query || "").trim();
+      if (!query) { sendJson(res, 400, { ok: false, error: { code: "MISSING_QUERY", message: "请输入检索问题或关键词" } }); return true; }
+      const folderFilter = String(body.folder || "").trim();
+      const includeStandard = body.includeStandard !== false && !team.isStandardLibrary && !folderFilter;
+      const searchTeamsList = includeStandard ? getAccessibleTeams(actor, team.id, { includeStandard: true }) : [team];
+      const rawKinds = Array.isArray(body.kinds) ? body.kinds : [];
+      const expandedKinds = rawKinds.includes("skill") ? [...new Set([...rawKinds, "workflow"])] : rawKinds;
+      const result = await ragEngine.searchTeams(searchTeamsList, {
+        query,
+        folder: folderFilter,
+        kinds: expandedKinds,
+        topK: Number(body.topK) || 8,
+        source: "sidebar",
+      });
+      result.hits = enrichHitsWithLayer(result.hits, searchTeamsList);
+      result.searchedStandardLibrary = includeStandard && searchTeamsList.some((t) => t.isStandardLibrary);
+      sendJson(res, 200, { ok: true, data: result });
+      return true;
+    }
+
+    // 4. Streamable HTTP MCP Endpoint (/client-api/collab/mcp)
+    if (pathname === "/client-api/collab/mcp") {
+      const actor = resolveAnyActor(req);
+      if (!actor) {
+        sendJson(res, 401, { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: pass Authorization: Bearer <th_pat_...>" } });
+        return true;
+      }
+      if (method === "GET") {
+        sendJson(res, 200, { ok: true, protocol: "mcp-streamable-http", user: actor.displayName });
+        return true;
+      }
+      if (method === "POST") {
+        const body = await readJsonBody(req);
+        if (Array.isArray(body)) {
+          const batch = [];
+          for (const x of body) {
+            const r = await handleRpc(actor, x);
+            if (r !== null) batch.push(r);
+          }
+          sendJson(res, 200, batch);
+          return true;
+        }
+        const out = await handleRpc(actor, body);
+        if (out === null) { res.writeHead(202); res.end(); return true; }
+        sendJson(res, 200, out);
+        return true;
+      }
+    }
+
+    // 4. Universal Document Text Parse (/client-api/collab/parse-doc)
+    if (pathname === "/client-api/collab/parse-doc" && method === "POST") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const filename = decodeURIComponent(String(req.headers["x-file-name"] || "")).toLowerCase();
+      const buf = await readRawBody(req);
+      try {
+        let text = "";
+        if (filename.endsWith(".docx") || buf.subarray(0, 2).toString("ascii") === "PK") {
+          text = extractTextFromDocxBuffer(buf);
+        } else if (filename.endsWith(".pdf") || buf.subarray(0, 4).toString("ascii") === "%PDF") {
+          try {
+            text = extractTextFromPdfBuffer(buf);
+          } catch (pureErr) {
+            // Optional fallback to system pdftotext if available
+            text = await new Promise((resolve, reject) => {
+              const child = execFile("pdftotext", ["-enc", "UTF-8", "-", "-"], { maxBuffer: 4 * 1024 * 1024, timeout: 10000 }, (err, stdout) => {
+                if (err || !String(stdout || "").trim()) return reject(pureErr);
+                resolve(String(stdout).replace(/\f/g, "\n").trim());
+              });
+              child.stdin.end(buf);
+            });
+          }
+        } else {
+          text = buf.toString("utf8").trim();
+        }
+        sendJson(res, 200, { ok: true, data: { text: text.slice(0, 38000), chars: text.length } });
+      } catch (err) {
+        sendJson(res, 422, { ok: false, error: { code: "PARSE_FAILED", message: err.message } });
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  return { handleRequest, ragEngine };
+}

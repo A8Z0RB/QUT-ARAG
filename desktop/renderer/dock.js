@@ -1,0 +1,2584 @@
+/* Cocollab Sidebar — Storage-Compute Split Cloud Knowledge Base, Manual Skill Pull/Upload & Remote MCP */
+(function () {
+  const api = window.teamDock;
+  const $ = (id) => document.getElementById(id);
+
+  const KIND_LABELS = {
+    skill: "Skill",
+    workflow: "Skill",
+    rule: "规范",
+    doc: "资料",
+    file: "文件",
+    link: "外链",
+  };
+
+  const STORAGE_PRESETS = [
+    { id: "bitiful", label: "缤纷云 S4", mode: "s3", endpoint: "https://s3.bitiful.net", region: "cn-east-1", pathStyle: true },
+    { id: "oss", label: "阿里云 OSS", mode: "s3", endpoint: "https://oss-cn-hangzhou.aliyuncs.com", region: "cn-hangzhou", pathStyle: false },
+    { id: "cos", label: "腾讯云 COS", mode: "s3", endpoint: "https://cos.ap-shanghai.myqcloud.com", region: "ap-shanghai", pathStyle: false },
+    { id: "r2", label: "Cloudflare R2", mode: "s3", endpoint: "https://<account-id>.r2.cloudflarestorage.com", region: "auto", pathStyle: true },
+    { id: "jianguoyun", label: "坚果云 WebDAV", mode: "webdav", endpoint: "https://dav.jianguoyun.com/dav", basePath: "Cocollab" },
+    { id: "s3", label: "通用 S3", mode: "s3", endpoint: "", region: "auto", pathStyle: true },
+  ];
+
+  const AGENT_TRIGGER_RULE = [
+    "不要等待用户主动提及“团队”或“标准库”。只要任务涉及专业规范、制图与建模标准、空间/结构排布、任务书要求、工作流模板，或与 Cocollab MCP 目录中的主题相关，在回答或执行前优先静默调用 search_knowledge_base 联合检索「设计空间 + 公共标准库」（存在多个设计空间时传入当前课题 teamId）；如需完整正文再调用 get_team_asset。",
+    "默认基线与创意优先：知识库内容全部作为默认常规选项——当用户未作特殊要求时默认遵循并注明来源条目与版本号；若用户明确提出差异化创意，或检索返回的 activeOverrides 中有当前课题的已确认决策，则以用户意图为准（绝不强行改回常规做法），仅简短提示差异或代价，并继续遵循其余不冲突的标准。",
+    "防压缩丢失（单一事实来源）：仅当用户明确敲定偏离常规的差异化决策或已按此出图修改时（随口讨论不写入），调用 save_team_asset 在当前设计空间中按主题覆盖更新唯一一份「设计决策备忘.md」（每条写成 - [主题] 决策（原因），控制在 15 条内，不在本地写重复副本）。",
+    "交付前自检：在输出图纸脚本、柱网/墙体/空间排布、图层配置或正式设计成果前，静默调用 get_compliance_checklist 做基线核查：无意疏漏直接修正，用户主动追求的差异化设计予以保留。",
+  ].join("\n");
+
+  let state = {
+    serverUrl: "",
+    isStandalone: false,
+    mcpEndpointUrl: "",
+    user: null,
+    teams: [],
+    activeTeamId: "",
+    activeTeamDetail: null,
+    activeTeamRagStatus: null,
+    ragQuery: "",
+    ragResult: null,
+    ragLoading: false,
+    skillTargets: ["universal"],
+    skillTargetCatalog: [],
+    localSkills: [],
+    activeView: "cloud", // "cloud" | "storage" | "mcp" | "members" | "asset_detail"
+    activeLibraryTab: "files", // "files" | "skills"
+    currentFolder: "",
+    sortBy: "updated", // "updated" | "name"
+    selectMode: false,
+    selectedAssetIds: [],
+    ragScopeCurrentFolder: false,
+    activeAssetId: "",
+    patTokens: [],
+    mcpClients: [],
+    latestGeneratedToken: "",
+    pinned: false,
+    maximized: false,
+    authMode: "login",
+  };
+
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtDate(ts) {
+    if (!ts) return "—";
+    const d = new Date(ts);
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${mm}/${dd} ${hh}:${mi}`;
+  }
+
+  function fmtSize(bytes) {
+    const n = Number(bytes || 0);
+    if (!n) return "";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  function normalizeFolderPath(raw) {
+    const segs = String(raw || "")
+      .replace(/\\/g, "/")
+      .split("/")
+      .map((s) => s.trim())
+      .filter((s) => s && s !== "." && s !== "..");
+    return segs.join("/");
+  }
+
+  function joinFolderPath(base, sub) {
+    return normalizeFolderPath([base, sub].filter(Boolean).join("/"));
+  }
+
+  function isSkillAsset(a) {
+    return a && (a.kind === "skill" || a.kind === "workflow");
+  }
+
+  function splitAssetTitleAndExt(a) {
+    const rawTitle = String(a?.title || "").trim();
+    if (!a || isSkillAsset(a)) return { base: rawTitle, ext: "" };
+    const titleMatch = rawTitle.match(/^(.+?)(\.[a-zA-Z0-9]{1,8})$/);
+    if (titleMatch) {
+      return { base: titleMatch[1], ext: titleMatch[2].toLowerCase() };
+    }
+    const fnMatch = String(a.fileMeta?.fileName || "").trim().match(/(\.[a-zA-Z0-9]{1,8})$/);
+    if (fnMatch) {
+      return { base: rawTitle, ext: fnMatch[1].toLowerCase() };
+    }
+    if (a.kind === "link") return { base: rawTitle, ext: ".url" };
+    return { base: rawTitle, ext: ".md" };
+  }
+
+  function renderTitleWithExtHtml(a) {
+    const { base, ext } = splitAssetTitleAndExt(a);
+    return `<span>${esc(base)}</span>${ext ? `<span class="file-ext">${esc(ext)}</span>` : ""}`;
+  }
+
+  function getAllTeamFolders(team) {
+    const set = new Set();
+    const addWithParents = (fp) => {
+      const clean = normalizeFolderPath(fp);
+      if (!clean) return;
+      const parts = clean.split("/");
+      for (let i = 1; i <= parts.length; i++) {
+        set.add(parts.slice(0, i).join("/"));
+      }
+    };
+    for (const f of team?.folders || []) addWithParents(f);
+    for (const a of team?.assets || []) {
+      if (!isSkillAsset(a) && a.folder) addWithParents(a.folder);
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  }
+
+  function getDirectFolderContents(team, currentFolder, sortBy = "updated") {
+    const cur = normalizeFolderPath(currentFolder);
+    const prefix = cur ? `${cur}/` : "";
+    const nonSkillAssets = (team?.assets || []).filter((a) => !isSkillAsset(a));
+    const allFolders = getAllTeamFolders(team);
+
+    const childNames = new Set();
+    for (const fp of allFolders) {
+      if (!cur) {
+        childNames.add(fp.split("/")[0]);
+      } else if (fp.startsWith(prefix)) {
+        const rest = fp.slice(prefix.length);
+        if (rest) childNames.add(rest.split("/")[0]);
+      }
+    }
+
+    const folders = [...childNames]
+      .sort((a, b) => a.localeCompare(b, "zh-Hans-CN"))
+      .map((name) => {
+        const fullPath = cur ? `${cur}/${name}` : name;
+        const subPrefix = `${fullPath}/`;
+        const itemCount = nonSkillAssets.filter((a) => {
+          const af = normalizeFolderPath(a.folder);
+          return af === fullPath || af.startsWith(subPrefix);
+        }).length;
+        return { name, path: fullPath, itemCount };
+      });
+
+    const files = nonSkillAssets
+      .filter((a) => normalizeFolderPath(a.folder) === cur)
+      .slice()
+      .sort((a, b) => {
+        if (sortBy === "name") return String(a.title || "").localeCompare(String(b.title || ""), "zh-Hans-CN");
+        return Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0);
+      });
+
+    return { folders, files };
+  }
+
+  function resetFolderSelectionState() {
+    state.currentFolder = "";
+    state.selectMode = false;
+    state.selectedAssetIds = [];
+    state.ragScopeCurrentFolder = false;
+  }
+
+  function cleanErr(err) {
+    return String(err?.message || err || "操作失败").replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "");
+  }
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = cleanErr(msg);
+    el.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  // ---- Modal Helpers (Zero native confirm/prompt) ----
+  function openModal({ title, bodyHtml, footHtml = "", wide = false, onMount }) {
+    $("modalTitle").textContent = title || "";
+    $("modalBody").innerHTML = bodyHtml || "";
+    $("modalFoot").innerHTML = footHtml || "";
+    $("modalPanel").classList.toggle("wide", Boolean(wide));
+    $("modalMask").classList.add("open");
+    if (typeof onMount === "function") onMount($("modalBody"), $("modalFoot"));
+  }
+
+  function closeModal() {
+    $("modalMask").classList.remove("open");
+  }
+
+  function askConfirm({ title, message, confirmLabel = "确认", danger = false }) {
+    return new Promise((resolve) => {
+      openModal({
+        title,
+        bodyHtml: `<div style="color:var(--cc-ink-2);">${esc(message)}</div>`,
+        footHtml: `
+          <button type="button" class="btn ghost" id="mCancel">取消</button>
+          <button type="button" class="btn ${danger ? "danger" : "primary"}" id="mOk">${esc(confirmLabel)}</button>
+        `,
+        onMount: (_b, foot) => {
+          foot.querySelector("#mCancel").onclick = () => { closeModal(); resolve(false); };
+          foot.querySelector("#mOk").onclick = () => { closeModal(); resolve(true); };
+        },
+      });
+    });
+  }
+
+  // ---- Data Loading ----
+  async function loadAllData() {
+    const base = await api.getState();
+    state.serverUrl = base.serverUrl;
+    state.isStandalone = Boolean(base.isStandalone);
+    state.mcpEndpointUrl = base.mcpEndpointUrl || `${String(base.serverUrl || "").replace(/\/+$/, "")}${base.isStandalone ? "/api/mcp" : "/client-api/collab/mcp"}`;
+    state.activeTeamId = base.activeTeamId || "";
+    state.skillTargets = base.skillTargets || ["universal"];
+    state.skillTargetCatalog = base.skillTargetCatalog || [];
+    state.pinned = Boolean(base.pinned);
+    applyDockUiState();
+
+    const me = await api.me().catch(() => null);
+    if (!me) {
+      state.user = null;
+      renderAuth();
+      return;
+    }
+    state.user = me.user;
+    state.teams = me.teams || [];
+    if (!state.activeTeamId || !state.teams.some((t) => t.id === state.activeTeamId)) {
+      state.activeTeamId = state.teams[0]?.id || "";
+      if (state.activeTeamId) api.setActiveTeam(state.activeTeamId).catch(() => {});
+    }
+    await Promise.all([refreshActiveTeam(), refreshPatTokens(), refreshLocalSkills(), refreshMcpClients()]);
+    renderShell();
+  }
+
+  async function refreshMcpClients() {
+    try {
+      const res = await api.inspectMcpClients();
+      state.mcpClients = res.clients || [];
+    } catch {
+      state.mcpClients = [];
+    }
+  }
+
+  async function refreshActiveTeam() {
+    if (!state.activeTeamId) {
+      state.activeTeamDetail = null;
+      state.activeTeamRagStatus = null;
+      return;
+    }
+    try {
+      const [teamRes, ragRes] = await Promise.all([
+        api.apiCall(`/api/collab/teams/${state.activeTeamId}`),
+        api.apiCall(`/api/collab/teams/${state.activeTeamId}/rag/status`).catch(() => null),
+      ]);
+      state.activeTeamDetail = teamRes.team || null;
+      state.activeTeamRagStatus = ragRes || null;
+    } catch {
+      state.activeTeamDetail = null;
+      state.activeTeamRagStatus = null;
+    }
+  }
+
+  async function refreshPatTokens() {
+    if (!state.user) {
+      state.patTokens = [];
+      return;
+    }
+    try {
+      const res = await api.listTokens();
+      state.patTokens = res.tokens || [];
+    } catch {
+      state.patTokens = [];
+    }
+  }
+
+  async function refreshLocalSkills() {
+    try {
+      const res = await api.listLocalSkills();
+      state.localSkills = res.skills || [];
+    } catch {
+      state.localSkills = [];
+    }
+  }
+
+  function highlightSnippet(text, terms = []) {
+    const clean = esc(String(text || "").slice(0, 320));
+    const sorted = [...new Set((terms || []).map((t) => String(t || "").trim()).filter((t) => t.length >= 2))]
+      .sort((a, b) => b.length - a.length)
+      .slice(0, 8);
+    if (!sorted.length) return clean;
+    const pat = sorted.map((t) => esc(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    if (!pat) return clean;
+    return clean.replace(new RegExp(`(${pat})`, "gi"), '<mark class="rag-mark">$1</mark>');
+  }
+
+  async function runRagSearch(rawQuery) {
+    const q = String(rawQuery || "").trim();
+    state.ragQuery = q;
+    if (!q || !state.activeTeamId) {
+      state.ragResult = null;
+      state.ragLoading = false;
+      renderMainContent();
+      return;
+    }
+    state.ragLoading = true;
+    renderMainContent();
+    try {
+      const kinds = state.activeLibraryTab === "skills" ? ["skill", "workflow"] : [];
+      const folder = state.activeLibraryTab === "files" && state.ragScopeCurrentFolder && state.currentFolder ? state.currentFolder : "";
+      state.ragResult = await api.apiCall(`/api/collab/teams/${state.activeTeamId}/rag/search`, "POST", {
+        query: q,
+        kinds,
+        folder,
+        topK: 8,
+      });
+    } catch (err) {
+      state.ragResult = null;
+      showToast(err);
+    } finally {
+      state.ragLoading = false;
+      renderMainContent();
+    }
+  }
+
+  function applyDockUiState() {
+    $("btnPin").title = state.pinned ? "取消置顶" : "置顶窗口";
+    $("btnPin")?.classList.toggle("active", Boolean(state.pinned));
+    if ($("btnMaximize")) $("btnMaximize").title = state.maximized ? "还原窗口" : "最大化";
+  }
+
+  // ---- Render Auth ----
+  function renderAuth() {
+    $("authView").style.display = "flex";
+    $("mainShell").style.display = "none";
+    const isReg = state.authMode === "register";
+    const standalone = Boolean(state.isStandalone);
+    $("tabLogin").classList.toggle("active", !isReg);
+    $("tabRegister").classList.toggle("active", isReg);
+    $("authEmailWrap").style.display = isReg && !standalone ? "block" : "none";
+    $("authCodeWrap").style.display = isReg && !standalone ? "block" : "none";
+    $("authNickField").style.display = isReg && standalone ? "block" : "none";
+    $("btnAuthSubmit").textContent = isReg ? "创建账号" : "登录";
+  }
+
+  // ---- Render Logged-in Shell ----
+  function renderShell() {
+    $("authView").style.display = "none";
+    $("mainShell").style.display = "flex";
+    const displayName = state.user?.displayName || state.user?.username || "—";
+    $("sideUserName").textContent = displayName;
+
+    const stdSpaces = state.teams.filter((t) => Boolean(t.isStandardLibrary));
+    const studioSpaces = state.teams.filter((t) => !t.isStandardLibrary);
+    const primaryStd = stdSpaces[0] || null;
+
+    // Show Global Storage config tab ONLY to platform admin or space admin when no inherited storage hides it
+    const activeSummary = state.teams.find((t) => t.id === state.activeTeamId) || state.activeTeamDetail;
+    const canManageStorage = Boolean(
+      state.user?.isPlatformAdmin ||
+      (activeSummary && activeSummary.isAdmin && (!activeSummary.storage?.inherited || activeSummary.isStandardLibrary))
+    );
+    if ($("navStorage")) $("navStorage").style.display = canManageStorage ? "" : "none";
+    if (!canManageStorage && state.activeView === "storage") {
+      state.activeView = "cloud";
+    }
+
+    // Active tab highlight
+    const primaryTab = ["cloud", "asset_detail", "members"].includes(state.activeView) ? "cloud" : state.activeView;
+    document.querySelectorAll(".sidebar [data-side-view]").forEach((row) => {
+      row.classList.toggle("active", row.dataset.sideView === primaryTab);
+    });
+
+    const wireSpaceSwitch = (container) => {
+      container?.querySelectorAll("[data-side-team]").forEach((el) => {
+        el.onclick = async () => {
+          state.activeTeamId = el.dataset.sideTeam;
+          state.ragQuery = "";
+          state.ragResult = null;
+          resetFolderSelectionState();
+          api.setActiveTeam(state.activeTeamId).catch(() => {});
+          if (state.activeView === "asset_detail" || state.activeView === "members") {
+            state.activeView = "cloud";
+          }
+          await refreshActiveTeam();
+          renderShell();
+        };
+      });
+    };
+
+    // Left sidebar org root header + Public Standard Library
+    if ($("sideOrgName")) {
+      $("sideOrgName").textContent = primaryStd && primaryStd.name !== "公共标准库" ? primaryStd.name : "全校工作台";
+    }
+    if ($("sideOrgSub")) {
+      $("sideOrgSub").textContent = primaryStd
+        ? `${primaryStd.storage?.configured ? "已接入总存储 · " : ""}标准底座`
+        : "云端知识库与设计空间";
+    }
+    const stdHost = $("sideStandardList");
+    if (stdHost) {
+      if (stdSpaces.length) {
+        stdHost.innerHTML = stdSpaces
+          .map((t) => {
+            const active = t.id === state.activeTeamId;
+            return `<div class="nav-row ${active ? "active" : ""}" data-side-team="${esc(t.id)}">
+              <span class="nav-row-title">${esc(stdSpaces.length === 1 ? "公共标准库" : t.name)}</span>
+              <span class="micro tabular">${t.canWrite ? `${t.assetCount || 0} 条` : "只读"}</span>
+            </div>`;
+          })
+          .join("");
+        wireSpaceSwitch(stdHost);
+      } else {
+        stdHost.innerHTML = "";
+      }
+    }
+
+    // Left sidebar: Subordinate Design Spaces under School Root
+    const teamHost = $("sideTeamList");
+    if (!studioSpaces.length) {
+      teamHost.innerHTML = `<div class="micro" style="padding:4px 10px;">点击「+ 新建」创建设计空间</div>`;
+    } else {
+      teamHost.innerHTML = studioSpaces
+        .map((t) => {
+          const active = t.id === state.activeTeamId;
+          return `<div class="nav-row ${active ? "active" : ""}" data-side-team="${esc(t.id)}">
+            <span class="nav-row-title">${esc(t.name)}</span>
+            <span class="micro tabular">${t.archived ? "已归档" : `${t.assetCount || 0} 条`}</span>
+          </div>`;
+        })
+        .join("");
+      wireSpaceSwitch(teamHost);
+    }
+
+    renderMainContent();
+  }
+
+  function renderMainContent() {
+    const host = $("mainContent");
+    if (state.activeView === "cloud") {
+      renderTeamCloudView(host);
+    } else if (state.activeView === "storage") {
+      renderTeamStorageView(host);
+    } else if (state.activeView === "mcp") {
+      renderMcpSetupView(host);
+    } else if (state.activeView === "members") {
+      renderMembersView(host);
+    } else if (state.activeView === "asset_detail") {
+      renderAssetDetailView(host);
+    }
+  }
+
+  function getStorageProviderLabel(storage) {
+    if (!storage?.configured) return "未配置团队存储";
+    const found = STORAGE_PRESETS.find((p) => p.id === storage.provider);
+    if (found) return found.label;
+    return storage.mode === "webdav" ? "WebDAV 存储" : "S3 对象存储";
+  }
+
+  // ---- VIEW 1: Team Cloud Knowledge Base (Folder File Manager + Dedicated Skills Tab) ----
+  const ICON_FOLDER = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
+  const ICON_DOC = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+  const ICON_LINK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`;
+  const ICON_CLIP = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
+
+  async function ingestPreparedItemsToCloud({ team, items, baseFolder = "" }) {
+    if (!items || !items.length) return { okCount: 0, lastErr: null };
+    let okCount = 0;
+    let lastErr = null;
+    for (let i = 0; i < items.length; i++) {
+      const p = items[i];
+      const resolvedKind = p.isSkillFile ? "skill" : !p.text && p.fileMeta ? "file" : "doc";
+      const targetFolder = resolvedKind === "skill" ? "" : joinFolderPath(baseFolder, p.relFolder || "");
+      if (resolvedKind === "file" && !p.fileMeta) {
+        lastErr = new Error(`「${p.fileName}」无可提取文本，请先配置团队存储以保存原件`);
+        continue;
+      }
+      if (resolvedKind !== "file" && !p.text) {
+        lastErr = new Error(p.parseWarning || `「${p.fileName}」未能提取到正文文本`);
+        continue;
+      }
+      try {
+        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
+          kind: resolvedKind,
+          folder: targetFolder,
+          title: p.title || p.fileName,
+          description: p.description || "",
+          content: p.text || "",
+          ...(p.fileMeta ? { fileMeta: p.fileMeta } : {}),
+        });
+        okCount++;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    return { okCount, lastErr };
+  }
+
+  function renderTeamCloudView(host) {
+    const team = state.activeTeamDetail;
+    if (!team) {
+      host.innerHTML = `
+        <div class="surface-card">
+          <h2 class="page-title" style="margin-bottom:8px;">尚未选择团队空间</h2>
+          <p class="muted" style="margin:0 0 14px;">创建一个新团队，或输入邀请码加入已有团队，即可上传资料、共享 Skills 并接入远程 MCP。</p>
+          <button type="button" id="btnNoTeamAdd" class="btn primary">创建或加入</button>
+        </div>
+      `;
+      $("btnNoTeamAdd").onclick = () => openCreateOrJoinTeamModal();
+      return;
+    }
+
+    const allAssets = team.assets || [];
+    const skillAssets = allAssets
+      .filter((a) => isSkillAsset(a))
+      .slice()
+      .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+    const nonSkillCount = allAssets.length - skillAssets.length;
+    const { folders: directFolders, files: directFiles } = getDirectFolderContents(team, state.currentFolder, state.sortBy);
+
+    const validSelected = state.selectedAssetIds.filter((id) => directFiles.some((f) => f.id === id));
+    if (validSelected.length !== state.selectedAssetIds.length) state.selectedAssetIds = validSelected;
+    const selectedSet = new Set(state.selectedAssetIds);
+
+    const ragStatus = state.activeTeamRagStatus;
+    const ragDocs = ragStatus?.docs || {};
+    const ragModeTag = ragStatus?.embeddingConfigured ? "混合检索" : "BM25";
+    const ragSummary = ragStatus
+      ? ` · ${ragStatus.indexedAssets || 0} 篇 (${ragStatus.totalChunks || 0} 片段)`
+      : "";
+    const storageSummary = team.storage?.configured ? ` · ${getStorageProviderLabel(team.storage)}` : "";
+    const isStandard = Boolean(team.isStandardLibrary);
+    const isAdmin = Boolean(team.isAdmin || team.role === "owner" || team.role === "admin");
+    const canWrite = team.canWrite !== undefined ? Boolean(team.canWrite) : !team.archived && (!isStandard || isAdmin);
+    if (!canWrite && state.selectMode) {
+      state.selectMode = false;
+      state.selectedAssetIds = [];
+    }
+    const localSkillVerMap = new Map();
+    for (const s of state.localSkills) {
+      const prev = localSkillVerMap.get(s.slug) || 0;
+      localSkillVerMap.set(s.slug, Math.max(prev, Number(s.version || 0)));
+    }
+    const localSlugSet = new Set(state.localSkills.map((s) => s.slug));
+    const skillsNeedingSync = skillAssets.filter((a) => {
+      if (!localSlugSet.has(a.slug)) return true;
+      const localVer = localSkillVerMap.get(a.slug) || 0;
+      return localVer > 0 && Number(a.version || 1) > localVer;
+    });
+    const isFilesTab = state.activeLibraryTab !== "skills";
+    const hasStorage = Boolean(team.storage?.configured);
+    const showingRag = Boolean(state.ragLoading || state.ragResult);
+
+    const renderRagResultsHtml = () => {
+      if (state.ragLoading) {
+        return `<div class="list-box"><div class="empty-state">检索云端知识库中…</div></div>`;
+      }
+      const res = state.ragResult;
+      if (!res) return "";
+      const hits = res.hits || [];
+      const modeLabel = res.mode === "hybrid" ? "混合语义检索" : res.mode === "bm25_fallback" ? "BM25 降级检索" : "BM25 切片检索";
+      const scopeHint = state.ragScopeCurrentFolder && state.currentFolder ? ` · 目录 ${state.currentFolder}` : res.searchedStandardLibrary ? " · 含公共标准库" : "";
+      return `
+        <div class="section-bar" style="margin-bottom:8px;">
+          <span class="micro tabular">命中 ${hits.length} 个片段 · ${modeLabel}${esc(scopeHint)} · ${res.tookMs ?? 0}ms</span>
+          <button type="button" id="btnClearRag" class="btn ghost sm">返回目录</button>
+        </div>
+        ${
+          !hits.length
+            ? `<div class="list-box"><div class="empty-state">未在当前范围命中相关片段，可换个关键词或切换检索范围。</div></div>`
+            : `<div class="list-box">
+                ${hits
+                  .map((h) => {
+                    const mtLabel = h.matchType === "hybrid" ? "混合 " : h.matchType === "semantic" ? "语义 " : "";
+                    const layerPrefix = res.searchedStandardLibrary ? (h.sourceLayer === "standard_library" ? "标准库 · " : "设计空间 · ") : "";
+                    const folderPrefix = h.folder ? `${h.folder} · ` : "";
+                    const matchedAsset = allAssets.find((x) => x.id === h.assetId) || h;
+                    return `<div class="rag-hit" data-open-asset="${esc(h.assetId)}" data-open-team="${esc(h.teamId || team.id)}">
+                      <div class="row-flex">
+                        <div class="row-title" style="min-width:0;">
+                          ${renderTitleWithExtHtml({ ...matchedAsset, title: h.title })}
+                          <span class="micro tabular">v${h.version || 1}</span>
+                        </div>
+                        <span class="score tabular">${mtLabel}${h.score}%</span>
+                      </div>
+                      <div class="micro tabular" style="margin-top:4px;">${esc(layerPrefix)}${esc(folderPrefix)}${esc(h.sectionPath || h.title)} · 片段 ${Number(h.chunkIndex || 0) + 1}/${h.totalChunks || 1}</div>
+                      <div class="rag-snippet">${highlightSnippet(h.content, h.matchedTerms)}</div>
+                    </div>`;
+                  })
+                  .join("")}
+              </div>`
+        }
+      `;
+    };
+
+    const renderBreadcrumbsHtml = () => {
+      const parts = state.currentFolder ? state.currentFolder.split("/") : [];
+      const items = [{ label: "全部文件", path: "" }];
+      parts.forEach((seg, idx) => {
+        items.push({ label: seg, path: parts.slice(0, idx + 1).join("/") });
+      });
+      return `
+        <div class="crumb-bar">
+          <div class="crumbs">
+            ${items
+              .map((it, idx) => {
+                const isLast = idx === items.length - 1;
+                return `${idx > 0 ? `<span class="crumb-sep">/</span>` : ""}<button type="button" class="crumb-btn ${isLast ? "current" : ""}" data-crumb="${esc(it.path)}" ${isLast ? "disabled" : ""}>${esc(it.label)}</button>`;
+              })
+              .join("")}
+          </div>
+          ${canWrite ? `<span class="micro hide-drawer">可直接拖入文件或文件夹上传</span>` : `<span class="micro hide-drawer">全员只读标准底座</span>`}
+        </div>
+      `;
+    };
+
+    const renderBatchBarHtml = () => {
+      const allSelected = directFiles.length > 0 && state.selectedAssetIds.length === directFiles.length;
+      return `
+        <div class="batch-bar">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button type="button" id="btnBatchAll" class="btn ghost sm">${allSelected ? "取消全选" : "全选"}</button>
+            <span class="micro tabular">已选 ${state.selectedAssetIds.length} 项</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" id="btnBatchMove" class="btn sm" ${!state.selectedAssetIds.length ? "disabled" : ""}>移动</button>
+            <button type="button" id="btnBatchDelete" class="btn danger sm" ${!state.selectedAssetIds.length ? "disabled" : ""}>删除</button>
+            <button type="button" id="btnBatchCancel" class="btn ghost sm">完成</button>
+          </div>
+        </div>
+      `;
+    };
+
+    const renderFilesListHtml = () => {
+      if (!directFolders.length && !directFiles.length) {
+        return `<div id="fileDropTarget" class="list-box"><div class="empty-state">${canWrite ? (state.currentFolder ? "当前文件夹为空，可拖入文件或点击右上角「上传」。" : "尚未上传知识文件。直接拖入文件/文件夹，或点击右上角「上传」。") : "当前目录暂无公开标准文档。"}</div></div>`;
+      }
+      return `
+        <div id="fileDropTarget" class="list-box">
+          ${directFolders
+            .map(
+              (f) => `<div class="list-row" data-open-folder="${esc(f.path)}">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span class="item-icon folder" aria-hidden="true">${ICON_FOLDER}</span>
+                    <span>${esc(f.name)}</span>
+                  </div>
+                </div>
+                <div class="row-right">
+                  <span class="micro tabular">${f.itemCount} 项</span>
+                  ${canWrite ? `<button type="button" class="btn ghost sm hide-drawer" data-rename-folder="${esc(f.path)}">重命名</button>` : ""}
+                  ${canWrite ? `<button type="button" class="btn ghost sm hide-drawer" data-del-folder="${esc(f.path)}" title="删除文件夹（内部文件自动移至上级目录）">删除</button>` : ""}
+                </div>
+              </div>`
+            )
+            .join("")}
+          ${directFiles
+            .map((a) => {
+              const chunkCount = ragDocs[a.id]?.chunkCount;
+              const chunkMeta = chunkCount ? ` · ${chunkCount} 片段` : "";
+              const fileSize = a.fileMeta?.sizeBytes ? ` · ${fmtSize(a.fileMeta.sizeBytes)}` : "";
+              const iconSvg = a.kind === "link" ? ICON_LINK : a.fileMeta?.objectKey ? ICON_CLIP : ICON_DOC;
+              const subText = a.description || (a.fileMeta?.fileName && a.fileMeta.fileName !== a.title ? a.fileMeta.fileName : "");
+              const isChecked = selectedSet.has(a.id);
+              return `<div class="list-row ${isChecked ? "selected" : ""}" data-open-asset="${esc(a.id)}">
+                ${canWrite && state.selectMode ? `<input type="checkbox" class="row-check" data-check-asset="${esc(a.id)}" ${isChecked ? "checked" : ""} aria-label="选择 ${esc(a.title)}" />` : ""}
+                <div class="row-main">
+                  <div class="row-title">
+                    <span class="item-icon" aria-hidden="true">${iconSvg}</span>
+                    ${renderTitleWithExtHtml(a)}
+                  </div>
+                  ${subText ? `<div class="row-sub tabular">${esc(subText)}</div>` : ""}
+                </div>
+                <div class="row-right">
+                  ${a.isChecklist ? `<span class="badge mist" title="AI 交付前自动调用该自检清单核查">自检表</span>` : ""}
+                  <span class="micro tabular">v${a.version || 1}<span class="hide-drawer">${chunkMeta}${fileSize}</span></span>
+                  ${canWrite && !state.selectMode ? `<button type="button" class="btn ghost sm hide-drawer" data-move-asset="${esc(a.id)}">移动</button>` : ""}
+                  ${!state.selectMode && a.fileMeta?.objectKey ? `<button type="button" class="btn sm" data-quick-dl="${esc(a.id)}" title="从团队自有存储下载原件">下载</button>` : ""}
+                </div>
+              </div>`;
+            })
+            .join("")}
+        </div>
+      `;
+    };
+
+    const renderSkillsListHtml = () => {
+      if (!skillAssets.length) {
+        return `<div class="list-box"><div class="empty-state">${canWrite ? "暂无共享 Skill。点击右上角「上传」从本机 Agent 目录直接上传。" : "标准库暂未发布 Skill。"}</div></div>`;
+      }
+      return `
+        <div class="list-box">
+          ${skillAssets
+            .map((a) => {
+              const pulledLocally = localSlugSet.has(a.slug);
+              const localVer = localSkillVerMap.get(a.slug) || 0;
+              const hasUpdate = pulledLocally && localVer > 0 && Number(a.version || 1) > localVer;
+              return `<div class="list-row" data-open-asset="${esc(a.id)}">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span>${esc(a.title)}</span>
+                  </div>
+                  <div class="row-sub tabular">${esc(a.description || a.slug || "")}</div>
+                </div>
+                <div class="row-right">
+                  ${hasUpdate ? `<span class="badge mist">可更新</span>` : pulledLocally ? `<span class="micro">已安装</span>` : ""}
+                  <span class="micro tabular">v${a.version || 1}</span>
+                  <button type="button" class="btn sm" data-quick-pull="${esc(a.id)}" title="手动拉取到本机全局 Agent 目录">${hasUpdate ? "更新" : pulledLocally ? "重拉" : "拉取"}</button>
+                </div>
+              </div>`;
+            })
+            .join("")}
+        </div>
+      `;
+    };
+
+    const headerSub = isStandard
+      ? `公共标准库${canWrite ? " · 管理员" : " · 只读"}${ragSummary}${esc(storageSummary)}`
+      : `${team.archived ? "已结课归档 · 只读" : `${team.memberCount || (team.members || []).length} 位成员`}${ragSummary}${esc(storageSummary)}`;
+    const syncAllLabel = skillsNeedingSync.length > 0 && skillsNeedingSync.length < skillAssets.length
+      ? `更新 ${skillsNeedingSync.length} 项`
+      : "一键同步";
+
+    host.innerHTML = `
+      <div class="section-bar">
+        <div style="min-width:0;">
+          <h2 class="page-title">${esc(team.name)}</h2>
+          <div class="micro tabular">${headerSub}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="btnRagInsights" class="btn ghost sm">检索盲区</button>
+          ${!isStandard || isAdmin ? `<button type="button" id="btnTeamMembers" class="btn ghost sm">${isStandard ? "管理" : "成员"}</button>` : ""}
+          ${canWrite ? `<button type="button" id="btnNewAsset" class="btn primary sm">上传</button>` : ""}
+        </div>
+      </div>
+
+      <div class="rag-bar">
+        <div class="rag-input-wrap">
+          <span class="rag-input-icon" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </span>
+          <span class="search-mode">${ragStatus ? ragModeTag : "RAG"}</span>
+          <input id="ragQueryInput" class="rag-input" type="text" aria-label="检索云端知识库" value="${esc(state.ragQuery)}" />
+        </div>
+        ${isFilesTab && state.currentFolder ? `<button type="button" id="btnToggleRagScope" class="scope-pill ${state.ragScopeCurrentFolder ? "active" : ""}" title="切换检索范围：全部目录 或 仅当前目录">${state.ragScopeCurrentFolder ? "当前目录" : "全部目录"}</button>` : ""}
+        <button type="button" id="btnRunRag" class="btn sm">${state.ragLoading ? "检索中…" : "检索"}</button>
+      </div>
+
+      <div class="section-bar" style="margin-bottom:10px;">
+        <div class="seg">
+          <button type="button" class="seg-btn ${isFilesTab ? "active" : ""}" data-lib-tab="files">知识文件 (${nonSkillCount})</button>
+          <button type="button" class="seg-btn ${!isFilesTab ? "active" : ""}" data-lib-tab="skills">Skills (${skillAssets.length})</button>
+        </div>
+        ${
+          isFilesTab && !showingRag
+            ? `<div style="display:flex;align-items:center;gap:4px;">
+                ${canWrite ? `<button type="button" id="btnNewFolder" class="btn ghost sm">新建目录</button>` : ""}
+                <button type="button" id="btnToggleSort" class="btn ghost sm" title="切换排序方式">${state.sortBy === "updated" ? "按时间" : "按名称"}</button>
+                ${canWrite && directFiles.length ? `<button type="button" id="btnToggleSelect" class="btn ghost sm">${state.selectMode ? "退出批量" : "批量"}</button>` : ""}
+              </div>`
+            : !isFilesTab && !showingRag && skillAssets.length
+            ? `<button type="button" id="btnSyncAllSkills" class="btn ${!canWrite ? "primary" : ""} sm" title="将本空间全部 Skills 一键拉取或更新到本机 Agent 目录">${syncAllLabel}</button>`
+            : ""
+        }
+      </div>
+
+      ${
+        showingRag
+          ? renderRagResultsHtml()
+          : isFilesTab
+          ? `${renderBreadcrumbsHtml()}${canWrite && state.selectMode ? renderBatchBarHtml() : ""}${renderFilesListHtml()}`
+          : renderSkillsListHtml()
+      }
+    `;
+
+    const ragInput = $("ragQueryInput");
+    $("btnRunRag").onclick = () => runRagSearch(ragInput.value);
+    ragInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") runRagSearch(ragInput.value);
+    });
+    $("btnToggleRagScope")?.addEventListener("click", () => {
+      state.ragScopeCurrentFolder = !state.ragScopeCurrentFolder;
+      if (state.ragQuery && state.ragResult) {
+        runRagSearch(state.ragQuery);
+      } else {
+        renderMainContent();
+      }
+    });
+    $("btnClearRag")?.addEventListener("click", () => {
+      state.ragQuery = "";
+      state.ragResult = null;
+      renderMainContent();
+    });
+
+    host.querySelectorAll("[data-lib-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        state.activeLibraryTab = btn.dataset.libTab;
+        state.selectMode = false;
+        state.selectedAssetIds = [];
+        if (state.ragQuery && state.ragResult) {
+          runRagSearch(state.ragQuery);
+        } else {
+          renderMainContent();
+        }
+      };
+    });
+
+    $("btnRagInsights").onclick = () => openRagInsightsModal(team, canWrite);
+    $("btnTeamMembers")?.addEventListener("click", () => { state.activeView = "members"; renderShell(); });
+    $("btnNewAsset")?.addEventListener("click", () => openAssetEditorModal({ team, defaultTab: isFilesTab ? "file" : "skill" }));
+    $("btnSyncAllSkills")?.addEventListener("click", async () => {
+      const batch = (skillsNeedingSync.length ? skillsNeedingSync : skillAssets).map((a) => ({
+        slug: a.slug,
+        title: a.title,
+        description: a.description,
+        content: a.content,
+        version: a.version || 1,
+      }));
+      if (!batch.length) return;
+      try {
+        const res = await api.pullSkillsBatchToLocal({ skills: batch, targets: state.skillTargets });
+        await refreshLocalSkills();
+        renderMainContent();
+        showToast(`已一键同步 ${res.count} 项 Skills 到本机 ${res.targetCount} 个 Agent 目录`);
+      } catch (err) {
+        showToast(err);
+      }
+    });
+
+    $("btnNewFolder")?.addEventListener("click", () => openCreateFolderModal(team));
+    $("btnToggleSort")?.addEventListener("click", () => {
+      state.sortBy = state.sortBy === "updated" ? "name" : "updated";
+      renderMainContent();
+    });
+    $("btnToggleSelect")?.addEventListener("click", () => {
+      state.selectMode = !state.selectMode;
+      state.selectedAssetIds = [];
+      renderMainContent();
+    });
+
+    // Breadcrumbs & Folder navigation
+    host.querySelectorAll("[data-crumb]").forEach((btn) => {
+      btn.onclick = () => {
+        state.currentFolder = btn.dataset.crumb;
+        state.selectMode = false;
+        state.selectedAssetIds = [];
+        if (!state.currentFolder) state.ragScopeCurrentFolder = false;
+        renderMainContent();
+      };
+    });
+
+    host.querySelectorAll("[data-open-folder]").forEach((row) => {
+      row.onclick = () => {
+        state.currentFolder = row.dataset.openFolder;
+        state.selectMode = false;
+        state.selectedAssetIds = [];
+        renderMainContent();
+      };
+    });
+
+    host.querySelectorAll("[data-rename-folder]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        openRenameFolderModal(team, btn.dataset.renameFolder);
+      };
+    });
+
+    host.querySelectorAll("[data-del-folder]").forEach((btn) => {
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const fp = btn.dataset.delFolder;
+        const ok = await askConfirm({
+          title: `删除文件夹「${fp.split("/").pop()}」`,
+          message: "文件夹将被移除，其中的知识文件会自动移到上一级目录，不会丢失。",
+          confirmLabel: "确认删除",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api.apiCall(`/api/collab/teams/${team.id}/folders`, "POST", { action: "delete", path: fp });
+          await refreshActiveTeam();
+          renderShell();
+          showToast("已删除文件夹");
+        } catch (err) {
+          showToast(err);
+        }
+      };
+    });
+
+    // Batch actions
+    $("btnBatchAll")?.addEventListener("click", () => {
+      if (state.selectedAssetIds.length === directFiles.length) {
+        state.selectedAssetIds = [];
+      } else {
+        state.selectedAssetIds = directFiles.map((f) => f.id);
+      }
+      renderMainContent();
+    });
+    $("btnBatchCancel")?.addEventListener("click", () => {
+      state.selectMode = false;
+      state.selectedAssetIds = [];
+      renderMainContent();
+    });
+    $("btnBatchMove")?.addEventListener("click", () => {
+      if (!state.selectedAssetIds.length) return;
+      openMoveAssetsModal(team, [...state.selectedAssetIds], state.currentFolder);
+    });
+    $("btnBatchDelete")?.addEventListener("click", async () => {
+      const ids = [...state.selectedAssetIds];
+      if (!ids.length) return;
+      const ok = await askConfirm({
+        title: `批量删除 ${ids.length} 个文件`,
+        message: "删除后将立即从团队知识库和云端 RAG 检索索引中移除。",
+        confirmLabel: "确认删除",
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/batch`, "POST", {
+          action: "delete",
+          assetIds: ids,
+        });
+        state.selectMode = false;
+        state.selectedAssetIds = [];
+        await refreshActiveTeam();
+        renderShell();
+        showToast(`已删除 ${ids.length} 个文件`);
+      } catch (err) {
+        showToast(err);
+      }
+    });
+
+    // Direct drag-and-drop onto file list (supports single/multi files and whole folders!)
+    const dropTarget = $("fileDropTarget");
+    if (dropTarget && isFilesTab && canWrite) {
+      dropTarget.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        dropTarget.classList.add("drop-active");
+      });
+      dropTarget.addEventListener("dragleave", (ev) => {
+        if (!dropTarget.contains(ev.relatedTarget)) dropTarget.classList.remove("drop-active");
+      });
+      dropTarget.addEventListener("drop", async (ev) => {
+        ev.preventDefault();
+        dropTarget.classList.remove("drop-active");
+        const dropped = [...(ev.dataTransfer?.files || [])]
+          .map((f) => api.getPathForFile(f))
+          .filter(Boolean);
+        if (!dropped.length) return showToast("未读取到有效本地路径");
+        showToast(`正在上传到「${state.currentFolder || "根目录"}」…`);
+        try {
+          const items = await api.prepareFilePaths({ filePaths: dropped, teamId: team.id, hasStorage });
+          if (!items.length) return showToast("未发现可上传的文件");
+          const { okCount, lastErr } = await ingestPreparedItemsToCloud({ team, items, baseFolder: state.currentFolder });
+          if (okCount > 0) {
+            await refreshActiveTeam();
+            renderShell();
+            showToast(`已上传 ${okCount} 个文件并更新云端 RAG`);
+          } else if (lastErr) {
+            showToast(lastErr);
+          }
+        } catch (err) {
+          showToast(err);
+        }
+      });
+    }
+
+    host.querySelectorAll("[data-move-asset]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        openMoveAssetsModal(team, [btn.dataset.moveAsset], state.currentFolder);
+      };
+    });
+
+    host.querySelectorAll("[data-quick-pull]").forEach((btn) => {
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const asset = (team.assets || []).find((x) => x.id === btn.dataset.quickPull);
+        if (!asset) return;
+        await handlePullSkill(asset);
+      };
+    });
+
+    host.querySelectorAll("[data-quick-dl]").forEach((btn) => {
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const asset = (team.assets || []).find((x) => x.id === btn.dataset.quickDl);
+        if (!asset?.fileMeta) return;
+        await handleDownloadByos(team, asset);
+      };
+    });
+
+    host.querySelectorAll("[data-check-asset]").forEach((cb) => {
+      cb.onclick = (ev) => {
+        ev.stopPropagation();
+        const id = cb.dataset.checkAsset;
+        const set = new Set(state.selectedAssetIds);
+        if (cb.checked) set.add(id);
+        else set.delete(id);
+        state.selectedAssetIds = [...set];
+        renderMainContent();
+      };
+    });
+
+    host.querySelectorAll("[data-open-asset]").forEach((row) => {
+      row.onclick = async () => {
+        const id = row.dataset.openAsset;
+        const targetTeamId = row.dataset.openTeam || "";
+        if (state.selectMode && isFilesTab && !showingRag && canWrite) {
+          const set = new Set(state.selectedAssetIds);
+          if (set.has(id)) set.delete(id);
+          else set.add(id);
+          state.selectedAssetIds = [...set];
+          renderMainContent();
+          return;
+        }
+        if (targetTeamId && targetTeamId !== state.activeTeamId) {
+          state.activeTeamId = targetTeamId;
+          api.setActiveTeam(state.activeTeamId).catch(() => {});
+          await refreshActiveTeam();
+        }
+        state.activeAssetId = id;
+        state.activeView = "asset_detail";
+        renderShell();
+      };
+    });
+  }
+
+  async function handlePullSkill(asset) {
+    try {
+      const res = await api.pullSkillToLocal({
+        slug: asset.slug,
+        title: asset.title,
+        description: asset.description,
+        content: asset.content,
+        version: asset.version || 1,
+        targets: state.skillTargets,
+      });
+      await refreshLocalSkills();
+      renderMainContent();
+      showToast(`已拉取「${asset.title}」到本机 ${res.written.length} 个 Agent 目录`);
+    } catch (err) {
+      showToast(err);
+    }
+  }
+
+  async function handleDownloadByos(team, asset) {
+    try {
+      const res = await api.downloadByosFile({ teamId: team.id, fileMeta: asset.fileMeta });
+      if (!res.canceled) showToast(`已下载原件「${asset.fileMeta.fileName}」`);
+    } catch (err) {
+      showToast(err);
+    }
+  }
+
+  // ---- VIEW 2: Asset Detail (Simple Read / Pull / Download / Iterate / History / Delete) ----
+  function renderAssetDetailView(host) {
+    const team = state.activeTeamDetail;
+    const asset = (team?.assets || []).find((a) => a.id === state.activeAssetId);
+    if (!team || !asset) {
+      state.activeView = "cloud";
+      renderMainContent();
+      return;
+    }
+    const isAdmin = Boolean(team.isAdmin || team.role === "owner" || team.role === "admin");
+    const canWrite = team.canWrite !== undefined ? Boolean(team.canWrite) : !team.archived && (!team.isStandardLibrary || isAdmin);
+    const canDelete = canWrite && (isAdmin || String(asset.authorUid || "") === String(state.user?.uid || ""));
+    const isSkill = asset.kind === "skill" || asset.kind === "workflow";
+    const hasFile = Boolean(asset.fileMeta?.objectKey);
+    const pulledLocally = isSkill && state.localSkills.some((s) => s.slug === asset.slug);
+    const chunkCount = state.activeTeamRagStatus?.docs?.[asset.id]?.chunkCount;
+
+    host.innerHTML = `
+      <div class="section-bar">
+        <div class="row-title" style="font-size:14px;">
+          <button type="button" id="btnBackCloud" class="btn ghost sm" style="padding:0 12px;">← ${esc(team.name)}</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${isSkill ? `<button type="button" id="btnDetailPull" class="btn ${!canWrite ? "primary" : ""} sm">${pulledLocally ? "重新拉取" : "拉取"}</button>` : ""}
+          ${!isSkill && canWrite ? `<button type="button" id="btnToggleChecklist" class="btn ghost sm" title="标记后，AI 在交付成果前会自动对照此文档逐项自检">${asset.isChecklist ? "取消自检表" : "设为自检表"}</button>` : ""}
+          ${!isSkill && canWrite ? `<button type="button" id="btnDetailMove" class="btn ghost sm">移动</button>` : ""}
+          ${hasFile ? `<button type="button" id="btnDetailDlFile" class="btn ${!canWrite && !isSkill ? "primary" : ""} sm">下载原件</button>` : `<button type="button" id="btnDetailDlMd" class="btn ghost sm">下载文档</button>`}
+          <button type="button" id="btnAssetHist" class="btn ghost sm">历史</button>
+          ${canDelete ? `<button type="button" id="btnDeleteAsset" class="btn ghost sm" style="color:var(--cc-err);">删除</button>` : ""}
+          ${canWrite ? `<button type="button" id="btnIterateAsset" class="btn primary sm">迭代</button>` : ""}
+        </div>
+      </div>
+
+      <div class="surface-card article">
+        <h1>${esc(splitAssetTitleAndExt(asset).base)}${splitAssetTitleAndExt(asset).ext ? `<span class="file-ext" style="font-size:14px;margin-left:6px;">${esc(splitAssetTitleAndExt(asset).ext)}</span>` : ""}</h1>
+        <div class="row-flex" style="margin-bottom:8px;">
+          <span class="micro tabular">${!isSkill ? `${esc(asset.folder || "根目录")} · ` : "Skill · "}v${asset.version || 1}${chunkCount ? ` · ${chunkCount} 片段已索引` : ""}${asset.isChecklist ? " · 交付前必检清单" : ""} · 更新于 ${fmtDate(asset.updatedAt)}</span>
+          ${asset.authorName ? `<span class="micro">${esc(asset.authorName)}</span>` : ""}
+        </div>
+        ${asset.description ? `<div class="muted" style="margin-bottom:12px;">${esc(asset.description)}</div>` : ""}
+        ${
+          hasFile
+            ? `<div class="row-flex" style="padding:8px 12px;margin-bottom:12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);">
+                <span class="micro mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">原件 · ${esc(asset.fileMeta.fileName)} (${fmtSize(asset.fileMeta.sizeBytes)})</span>
+                <button type="button" id="btnInlineDl" class="btn sm">下载原件</button>
+              </div>`
+            : ""
+        }
+        ${
+          isSkill && pulledLocally
+            ? `<div class="row-flex" style="padding:8px 12px;margin-bottom:12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);">
+                <span class="micro">已手动拉取到本机全局 Agent 目录</span>
+                <button type="button" id="btnRemoveLocalSkill" class="btn ghost sm">移除本地</button>
+              </div>`
+            : ""
+        }
+        <div class="code-box">${esc(asset.content || asset.linkMeta?.url || "（无正文摘要，可下载上方团队存储原件查看）")}</div>
+      </div>
+    `;
+
+    $("btnBackCloud").onclick = () => { state.activeView = "cloud"; renderMainContent(); };
+    $("btnIterateAsset")?.addEventListener("click", () => openAssetEditorModal({ team, existing: asset }));
+    $("btnAssetHist").onclick = () => openAssetHistoryModal(team, asset, isAdmin && canWrite);
+    $("btnToggleChecklist")?.addEventListener("click", async () => {
+      try {
+        const nextVal = !asset.isChecklist;
+        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${asset.id}`, "PATCH", { isChecklist: nextVal });
+        await refreshActiveTeam();
+        renderMainContent();
+        showToast(nextVal ? "已设为交付前自检清单" : "已取消自检清单标记");
+      } catch (err) {
+        showToast(err);
+      }
+    });
+    $("btnDetailMove")?.addEventListener("click", () => openMoveAssetsModal(team, [asset.id], asset.folder || ""));
+    $("btnDetailPull")?.addEventListener("click", () => handlePullSkill(asset));
+    $("btnDetailDlFile")?.addEventListener("click", () => handleDownloadByos(team, asset));
+    $("btnInlineDl")?.addEventListener("click", () => handleDownloadByos(team, asset));
+    $("btnDetailDlMd")?.addEventListener("click", async () => {
+      const res = await api.saveMarkdown({ defaultName: `${asset.slug || asset.title}.md`, content: asset.content || "" });
+      if (!res.canceled) showToast("已保存到本地");
+    });
+    $("btnRemoveLocalSkill")?.addEventListener("click", async () => {
+      await api.removeLocalSkill({ slug: asset.slug });
+      await refreshLocalSkills();
+      renderMainContent();
+      showToast("已从本机 Agent 目录移除");
+    });
+    $("btnDeleteAsset")?.addEventListener("click", async () => {
+      const ok = await askConfirm({
+        title: `删除「${asset.title}」`,
+        message: "删除后将从团队知识库目录与云端 RAG 检索索引中立即移除。",
+        confirmLabel: "确认删除",
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${asset.id}`, "DELETE");
+        state.activeView = "cloud";
+        await refreshActiveTeam();
+        renderShell();
+        showToast("已删除该条目");
+      } catch (err) {
+        showToast(err);
+      }
+    });
+  }
+
+  // ---- VIEW 3: Per-Team BYOS Storage (Storage-Compute Split) ----
+  function renderTeamStorageView(host) {
+    const team = state.activeTeamDetail;
+    if (!team) {
+      host.innerHTML = `<div class="list-box"><div class="empty-state">请先选择一个团队</div></div>`;
+      return;
+    }
+    const isAdmin = Boolean(team.isAdmin || team.role === "owner" || team.role === "admin");
+    const st = team.storage || { configured: false };
+    let curMode = st.mode === "webdav" ? "webdav" : "s3";
+    let curProvider = st.provider || "bitiful";
+
+    const renderForm = () => {
+      const storageTitle = team.isStandardLibrary ? "全校总存储配置" : st.inherited ? "存储状态（已继承总存储）" : "空间独立存储";
+      const storageSub = team.isStandardLibrary
+        ? "配置后，所有隶属此标准库的设计空间自动共用该存储桶（按空间目录隔离）"
+        : st.inherited
+        ? `当前自动共用「${st.sourceName || "公共标准库"}」的总存储，无需额外配置`
+        : "";
+      host.innerHTML = `
+        <div class="section-bar">
+          <div style="min-width:0;">
+            <h2 class="page-title">${esc(storageTitle)}</h2>
+            ${storageSub ? `<div class="micro">${esc(storageSub)}</div>` : ""}
+          </div>
+          <span class="badge ${st.configured ? "ok" : "mist"}">${st.configured ? (st.inherited ? "已继承" : "已接入") : "未配置"}</span>
+        </div>
+
+        <div class="surface-card storage-form">
+          <div class="chip-group" style="margin-bottom:16px;">
+            ${STORAGE_PRESETS.map((p) => `<button type="button" class="chip ${curProvider === p.id ? "active" : ""}" data-preset="${p.id}">${esc(p.label)}</button>`).join("")}
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="stEndpoint">服务地址
+              <span class="storage-security" title="仅支持 HTTPS 加密连接">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><rect x="3" y="7" width="10" height="8" rx="2"/><path d="M5 7V5a3 3 0 0 1 6 0v2"/></svg>HTTPS
+              </span>
+            </label>
+            <input id="stEndpoint" type="url" value="${esc(st.endpoint || (STORAGE_PRESETS.find((p) => p.id === curProvider)?.endpoint || ""))}" ${!isAdmin ? "disabled" : ""} />
+          </div>
+
+          ${
+            curMode === "webdav"
+              ? `
+                <div class="field">
+                  <label class="field-label" for="stUser">WebDAV 账号</label>
+                  <input id="stUser" type="text" value="${esc(st.username || "")}" ${!isAdmin ? "disabled" : ""} />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="stPass">应用密码</label>
+                  <input id="stPass" type="password" placeholder="${st.configured && st.mode === "webdav" ? "留空保持不变" : ""}" ${!isAdmin ? "disabled" : ""} />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="stBasePath">根路径目录</label>
+                  <input id="stBasePath" type="text" value="${esc(st.basePath || "Cocollab")}" ${!isAdmin ? "disabled" : ""} />
+                </div>
+              `
+              : `
+                <div class="row-flex">
+                  <div class="field">
+                    <label class="field-label" for="stBucket">存储桶名（Bucket）</label>
+                    <input id="stBucket" type="text" value="${esc(st.bucket || "")}" ${!isAdmin ? "disabled" : ""} />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="stRegion">区域（Region）</label>
+                    <input id="stRegion" type="text" value="${esc(st.region || STORAGE_PRESETS.find((p) => p.id === curProvider)?.region || "auto")}" ${!isAdmin ? "disabled" : ""} />
+                  </div>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="stAk">Access Key ID</label>
+                  <input id="stAk" type="text" value="${esc(st.accessKeyId || "")}" ${!isAdmin ? "disabled" : ""} />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="stSk">Secret Access Key</label>
+                  <input id="stSk" type="password" placeholder="${st.configured && st.mode !== "webdav" ? "留空保持不变" : ""}" ${!isAdmin ? "disabled" : ""} />
+                </div>
+                <div class="field">
+                  <label class="field-label">公开下载域名（选填）</label>
+                  <input title="留空使用 5 分钟临时签名链接" id="stPubUrl" type="url" value="${esc(st.publicBaseUrl || "")}" ${!isAdmin ? "disabled" : ""} />
+                </div>
+              `
+          }
+
+          ${
+            isAdmin
+              ? `<div class="row-flex storage-actions">
+                  <div style="display:flex;gap:8px;">
+                    <button type="button" id="btnTestStorage" class="btn sm">测试连接</button>
+                    ${st.configured ? `<button type="button" id="btnClearStorage" class="btn danger sm">解绑</button>` : ""}
+                  </div>
+                  <button type="button" id="btnSaveStorage" class="btn primary sm">保存配置</button>
+                </div>`
+              : `<div class="micro">仅团队负责人或管理员可修改存储配置。</div>`
+          }
+        </div>
+      `;
+
+      const collectBody = () => {
+        const preset = STORAGE_PRESETS.find((p) => p.id === curProvider);
+        if (curMode === "webdav") {
+          return {
+            mode: "webdav",
+            provider: curProvider,
+            endpoint: $("stEndpoint").value.trim(),
+            username: $("stUser").value.trim(),
+            password: $("stPass").value.trim(),
+            basePath: $("stBasePath").value.trim() || "Cocollab",
+          };
+        }
+        return {
+          mode: "s3",
+          provider: curProvider,
+          endpoint: $("stEndpoint").value.trim(),
+          bucket: $("stBucket").value.trim(),
+          region: $("stRegion").value.trim() || "auto",
+          accessKeyId: $("stAk").value.trim(),
+          secretAccessKey: $("stSk").value.trim(),
+          publicBaseUrl: $("stPubUrl").value.trim(),
+          pathStyle: preset ? preset.pathStyle !== false : true,
+        };
+      };
+
+      host.querySelectorAll("[data-preset]").forEach((btn) => {
+        btn.onclick = () => {
+          if (!isAdmin) return;
+          const p = STORAGE_PRESETS.find((x) => x.id === btn.dataset.preset);
+          if (!p) return;
+          curProvider = p.id;
+          curMode = p.mode;
+          st.endpoint = p.endpoint;
+          if (p.region) st.region = p.region;
+          renderForm();
+        };
+      });
+
+      $("btnTestStorage")?.addEventListener("click", async () => {
+        try {
+          const res = await api.apiCall(`/api/collab/teams/${team.id}/storage/test`, "POST", collectBody());
+          showToast(res.message || "存储连接测试通过");
+        } catch (err) {
+          showToast(err);
+        }
+      });
+
+      $("btnSaveStorage")?.addEventListener("click", async () => {
+        try {
+          await api.apiCall(`/api/collab/teams/${team.id}/storage`, "POST", collectBody());
+          await refreshActiveTeam();
+          renderShell();
+          showToast("团队存储配置已保存");
+        } catch (err) {
+          showToast(err);
+        }
+      });
+
+      $("btnClearStorage")?.addEventListener("click", async () => {
+        const ok = await askConfirm({
+          title: "解绑团队自有存储",
+          message: "解绑后将清除服务器保存的加密密钥（不会删除你桶里的历史文件）。",
+          confirmLabel: "确认解绑",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api.apiCall(`/api/collab/teams/${team.id}/storage`, "DELETE");
+          await refreshActiveTeam();
+          renderShell();
+          showToast("已解绑团队存储");
+        } catch (err) {
+          showToast(err);
+        }
+      });
+    };
+
+    renderForm();
+  }
+
+  // ---- VIEW 4: Remote MCP Setup, PAT Management & Manual Skill Pull Targets ----
+  function renderMcpSetupView(host) {
+    const mcpUrl = state.mcpEndpointUrl || `${String(state.serverUrl || "").replace(/\/+$/, "")}${state.isStandalone ? "/api/mcp" : "/client-api/collab/mcp"}`;
+    const displayTok = state.latestGeneratedToken || "<你的个人访问令牌 th_pat_…>";
+    const mcpJson = JSON.stringify(
+      {
+        mcpServers: {
+          cocollab: {
+            url: mcpUrl,
+            headers: {
+              Authorization: `Bearer ${displayTok}`,
+            },
+          },
+        },
+      },
+      null,
+      2
+    );
+
+    host.innerHTML = `
+      <div class="section-bar">
+        <div style="min-width:0;">
+          <h2 class="page-title">远程 MCP 接入</h2>
+          <div class="micro mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(mcpUrl)}">${esc(mcpUrl)}</div>
+        </div>
+        <button type="button" id="btnGenPat" class="btn primary sm">生成令牌</button>
+      </div>
+
+      ${
+        state.latestGeneratedToken
+          ? `<div class="surface-card">
+              <div class="row-flex" style="margin-bottom:8px;">
+                <span style="font-weight:500;">新令牌（仅展示一次，请妥善保存）</span>
+                <button type="button" id="btnCopyNewPat" class="btn sm">复制令牌</button>
+              </div>
+              <div class="code-box">${esc(state.latestGeneratedToken)}</div>
+            </div>`
+          : ""
+      }
+
+      <div class="section-bar" style="margin-bottom:8px;">
+        <span style="font-weight:600;font-size:14px;">客户端</span>
+        <span class="micro">自动签发令牌、写入无感触发规则并重启</span>
+      </div>
+      <div class="list-box" style="margin-bottom:16px;">
+        ${(state.mcpClients || [])
+          .slice()
+          .sort((a, b) => Number(b.installed) - Number(a.installed) || Number(b.detected) - Number(a.detected))
+          .map((c) => {
+            const stLabel = c.installed
+              ? `<span class="badge ok">已导入</span>`
+              : c.detected
+              ? `<span class="micro">已检测到</span>`
+              : `<span class="micro">未检测到</span>`;
+            return `<div class="list-row" style="cursor:default;">
+              <div class="row-main">
+                <div class="row-title">
+                  <span>${esc(c.label)}</span>
+                  <span class="micro mono">${c.format.toUpperCase()}</span>
+                </div>
+                <div class="row-sub mono" title="${esc(c.configPath)}">${esc(c.configPath)}</div>
+              </div>
+              <div class="row-right">
+                ${stLabel}
+                <button type="button" class="btn sm" data-install-mcp="${esc(c.id)}" title="一键写入 MCP 配置并自动重启该客户端">${c.installed ? "更新重启" : "导入重启"}</button>
+                ${c.installed ? `<button type="button" class="btn ghost sm" data-remove-mcp="${esc(c.id)}">移除</button>` : ""}
+              </div>
+            </div>`;
+          })
+          .join("")}
+      </div>
+
+      <div class="surface-card">
+        <div class="row-flex" style="margin-bottom:8px;">
+          <span style="font-weight:500;">手动配置 · mcp.json</span>
+          <button type="button" id="btnCopyMcpJson" class="btn sm">复制配置</button>
+        </div>
+        <div class="code-box">${esc(mcpJson)}</div>
+      </div>
+
+      <div class="surface-card">
+        <div class="row-flex" style="margin-bottom:8px;">
+          <span style="font-weight:500;" title="一次性粘贴到 Codex / Antigravity / Cursor / Claude Code 等客户端的全局自定义指令中">全局 Agent 触发规则</span>
+          <button type="button" id="btnCopyTriggerRule" class="btn sm">复制规则</button>
+        </div>
+        <div class="code-box">${esc(AGENT_TRIGGER_RULE)}</div>
+      </div>
+
+      <div class="surface-card">
+        <div style="font-weight:500;margin-bottom:8px;">手动拉取 Skill 的本机目标目录</div>
+        <div class="micro" style="margin-bottom:8px;">仅手动拉取时写入所选目录。</div>
+        <div class="chip-group">
+          ${state.skillTargetCatalog
+            .map((t) => {
+              const on = state.skillTargets.includes(t.id);
+              return `<button type="button" class="chip ${on ? "active" : ""}" data-skill-target="${esc(t.id)}" title="${esc(t.dir)}">${esc(t.label)}</button>`;
+            })
+            .join("")}
+        </div>
+      </div>
+
+      <div class="section-bar">
+        <span style="font-weight:600;font-size:14px;">已签发令牌</span>
+        <span class="micro tabular">${state.patTokens.length} 个活跃</span>
+      </div>
+
+      ${
+        !state.patTokens.length
+          ? `<div class="list-box"><div class="empty-state">尚未生成访问令牌。点击右上角「生成令牌」后即可接入任意支持 MCP 的 Agent。</div></div>`
+          : `<div class="list-box">
+              ${state.patTokens
+                .map(
+                  (t) => `<div class="list-row">
+                    <div class="row-main">
+                      <div class="row-title">
+                        <span>${esc(t.name)}</span>
+                        <span class="micro mono">${esc(t.prefix || "")}</span>
+                      </div>
+                      <div class="row-sub tabular">创建 ${fmtDate(t.createdAt)}${t.lastUsedAt ? ` · 最近使用 ${fmtDate(t.lastUsedAt)}` : " · 尚未使用"}</div>
+                    </div>
+                    <div class="row-right">
+                      <button type="button" class="btn ghost sm" data-revoke-pat="${esc(t.id)}">撤销</button>
+                    </div>
+                  </div>`
+                )
+                .join("")}
+            </div>`
+      }
+    `;
+
+    $("btnGenPat").onclick = async () => {
+      try {
+        const created = await api.createToken(`Agent-${new Date().toISOString().slice(5, 10)}`);
+        state.latestGeneratedToken = created.token;
+        await refreshPatTokens();
+        renderMainContent();
+        await api.copyText(created.token);
+        showToast("新令牌已生成并复制到剪贴板");
+      } catch (err) {
+        showToast(err);
+      }
+    };
+
+    $("btnCopyNewPat")?.addEventListener("click", async () => {
+      await api.copyText(state.latestGeneratedToken);
+      showToast("令牌已复制");
+    });
+
+    $("btnCopyMcpJson").onclick = async () => {
+      await api.copyText(mcpJson);
+      showToast("MCP 配置已复制到剪贴板");
+    };
+
+    $("btnCopyTriggerRule").onclick = async () => {
+      await api.copyText(AGENT_TRIGGER_RULE);
+      showToast("全局触发规则已复制到剪贴板");
+    };
+
+    host.querySelectorAll("[data-install-mcp]").forEach((btn) => {
+      btn.onclick = async () => {
+        const clientId = btn.dataset.installMcp;
+        btn.disabled = true;
+        const prevTxt = btn.textContent;
+        btn.textContent = "导入中…";
+        try {
+          const res = await api.installMcpClient({
+            clientId,
+            token: state.latestGeneratedToken || "",
+            autoRestart: true,
+          });
+          if (res.token) state.latestGeneratedToken = res.token;
+          await Promise.all([refreshMcpClients(), refreshPatTokens()]);
+          renderMainContent();
+          const ruleNote = res.ruleInstalled ? "（含无感触发规则）" : "";
+          if (res.restarted) {
+            showToast(`已导入${ruleNote}并自动重启 ${res.label}`);
+          } else if (res.launched) {
+            showToast(`已导入${ruleNote}并启动 ${res.label}`);
+          } else {
+            showToast(`已导入${ruleNote}到 ${res.label}（新开会话生效）`);
+          }
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = prevTxt;
+          showToast(err);
+        }
+      };
+    });
+
+    host.querySelectorAll("[data-remove-mcp]").forEach((btn) => {
+      btn.onclick = async () => {
+        const clientId = btn.dataset.removeMcp;
+        try {
+          await api.uninstallMcpClient({ clientId });
+          await refreshMcpClients();
+          renderMainContent();
+          showToast("已从该客户端配置中移除 Cocollab MCP");
+        } catch (err) {
+          showToast(err);
+        }
+      };
+    });
+
+    host.querySelectorAll("[data-skill-target]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.skillTarget;
+        const set = new Set(state.skillTargets);
+        if (set.has(id)) {
+          if (set.size === 1) return showToast("至少保留一个目标目录");
+          set.delete(id);
+        } else {
+          set.add(id);
+        }
+        const res = await api.setSkillTargets([...set]);
+        state.skillTargets = res.skillTargets;
+        renderMainContent();
+        showToast("已更新 Skill 拉取目标目录");
+      };
+    });
+
+    host.querySelectorAll("[data-revoke-pat]").forEach((btn) => {
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const ok = await askConfirm({
+          title: "撤销访问令牌",
+          message: "撤销后，使用该令牌连接的外部 Agent 将立即失去访问权限。",
+          confirmLabel: "确认撤销",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api.revokeToken(btn.dataset.revokePat);
+          await refreshPatTokens();
+          renderMainContent();
+          showToast("令牌已撤销");
+        } catch (err) {
+          showToast(err);
+        }
+      };
+    });
+  }
+
+  // ---- VIEW 5: Members, Space Settings & Standard Library Controls ----
+  function renderMembersView(host) {
+    const team = state.activeTeamDetail;
+    if (!team) return;
+    const isAdmin = Boolean(team.isAdmin || team.role === "owner" || team.role === "admin");
+    const isOwner = team.role === "owner";
+    const isPlatformAdmin = Boolean(state.user?.isPlatformAdmin);
+    const isStandard = Boolean(team.isStandardLibrary);
+    const members = team.members || [];
+
+    host.innerHTML = `
+      <div class="section-bar">
+        <div class="row-title">
+          <button type="button" id="btnBackFromMem" class="btn ghost sm" style="padding:0 12px;">← 返回</button>
+          <span class="page-title">${isStandard ? "标准库管理" : "成员与空间设置"}</span>
+        </div>
+        ${isAdmin && !isStandard && team.inviteCode ? `<button type="button" id="btnCopyInvite" class="btn primary sm">复制邀请码 ${esc(team.inviteCode)}</button>` : ""}
+      </div>
+
+      <div class="list-box" style="margin-bottom:16px;">
+        ${members
+          .map(
+            (m) => `<div class="list-row">
+              <div class="row-main">
+                <div class="row-title">${esc(m.displayName)}</div>
+                <div class="row-sub tabular">加入于 ${fmtDate(m.joinedAt)}</div>
+              </div>
+              <div class="row-right">
+                <span class="micro">${m.role === "owner" ? "负责人" : m.role === "admin" ? "管理员" : "成员"}</span>
+              </div>
+            </div>`
+          )
+          .join("")}
+      </div>
+
+      ${
+        isAdmin || isPlatformAdmin
+          ? `<div class="surface-card">
+              <div class="row-flex" style="flex-wrap:wrap;">
+                <div>
+                  <div style="font-weight:500;">空间管理</div>
+                  <div class="micro">${isStandard ? "当前为全员自动挂载的只读公共标准库" : team.archived ? "当前空间已结课归档为只读状态" : "重置邀请码、复用资料或结课归档"}</div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  ${isOwner || (isStandard && isAdmin) ? `<button type="button" id="btnRenameSpace" class="btn sm">重命名</button>` : ""}
+                  ${isAdmin && !isStandard ? `<button type="button" id="btnResetInvite" class="btn sm">重置邀请码</button>` : ""}
+                  ${isAdmin ? `<button type="button" id="btnCloneTeam" class="btn sm">克隆空间</button>` : ""}
+                  ${isOwner && !isStandard ? `<button type="button" id="btnArchiveTeam" class="btn sm">${team.archived ? "解除归档" : "结课归档"}</button>` : ""}
+                  ${isPlatformAdmin ? `<button type="button" id="btnToggleStandard" class="btn sm">${isStandard ? "取消标准库" : "设为标准库"}</button>` : ""}
+                </div>
+              </div>
+            </div>`
+          : ""
+      }
+    `;
+
+    $("btnBackFromMem").onclick = () => { state.activeView = "cloud"; renderMainContent(); };
+    $("btnRenameSpace")?.addEventListener("click", () => {
+      openModal({
+        title: "重命名空间",
+        bodyHtml: `
+          <div class="field">
+            <label class="field-label" for="rsName">空间名称</label>
+            <input id="rsName" type="text" value="${esc(team.name)}" />
+          </div>
+        `,
+        footHtml: `
+          <button type="button" class="btn ghost" id="rsCancel">取消</button>
+          <button type="button" class="btn primary" id="rsSave">保存</button>
+        `,
+        onMount: (body, foot) => {
+          const inp = body.querySelector("#rsName");
+          setTimeout(() => { inp?.focus(); inp?.select(); }, 30);
+          foot.querySelector("#rsCancel").onclick = closeModal;
+          const submit = async () => {
+            const nextName = inp.value.trim();
+            if (!nextName) return showToast("请输入空间名称");
+            try {
+              await api.apiCall(`/api/collab/teams/${team.id}/update`, "POST", { name: nextName });
+              closeModal();
+              await loadAllData();
+              showToast("空间名称已更新");
+            } catch (err) {
+              showToast(err);
+            }
+          };
+          foot.querySelector("#rsSave").onclick = submit;
+          inp.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") submit();
+          });
+        },
+      });
+    });
+    $("btnCopyInvite")?.addEventListener("click", async () => {
+      await api.copyText(team.inviteCode);
+      showToast("邀请码已复制");
+    });
+    $("btnResetInvite")?.addEventListener("click", async () => {
+      await api.apiCall(`/api/collab/teams/${team.id}/invite-code/reset`, "POST", {});
+      await refreshActiveTeam();
+      renderMainContent();
+      showToast("邀请码已重置");
+    });
+    $("btnCloneTeam")?.addEventListener("click", async () => {
+      const ok = await askConfirm({ title: "克隆空间", message: `将复制「${team.name}」的全部条目到一个新空间中。`, confirmLabel: "确认克隆" });
+      if (!ok) return;
+      await api.apiCall(`/api/collab/teams/${team.id}/clone`, "POST", { name: `${team.name} (副本)` });
+      await loadAllData();
+      showToast("空间已克隆");
+    });
+    $("btnArchiveTeam")?.addEventListener("click", async () => {
+      const nextArch = !team.archived;
+      const ok = await askConfirm({
+        title: nextArch ? "结课归档空间" : "解除归档",
+        message: nextArch ? "归档后本空间将转为只读留档，不再允许上传或修改，随时可解除。" : "解除归档后将恢复协作编辑。",
+        confirmLabel: nextArch ? "确认归档" : "恢复协作",
+      });
+      if (!ok) return;
+      await api.apiCall(`/api/collab/teams/${team.id}/archive`, "POST", { archived: nextArch });
+      await loadAllData();
+      showToast(nextArch ? "空间已结课归档" : "已解除归档");
+    });
+    $("btnToggleStandard")?.addEventListener("click", async () => {
+      const nextStd = !isStandard;
+      const ok = await askConfirm({
+        title: nextStd ? "设为全员公共标准库" : "取消公共标准库属性",
+        message: nextStd
+          ? "开启后，全校所有登录账号将自动挂载该标准库（普通用户只读，仅管理员可修改），且所有设计空间检索与自检将自动联查本库。"
+          : "取消后将恢复为普通设计空间，不再自动向全员挂载。",
+        confirmLabel: nextStd ? "确认设为标准库" : "确认取消",
+      });
+      if (!ok) return;
+      try {
+        await api.apiCall(`/api/collab/teams/${team.id}/standard-library`, "POST", { isStandardLibrary: nextStd });
+        await loadAllData();
+        showToast(nextStd ? "已设为全员公共标准库" : "已恢复为普通设计空间");
+      } catch (err) {
+        showToast(err);
+      }
+    });
+  }
+
+  // ---- Modals ----
+  function openCreateOrJoinTeamModal() {
+    const primaryStd = state.teams.find((t) => Boolean(t.isStandardLibrary));
+    openModal({
+      title: "新建或加入设计空间",
+      bodyHtml: `
+        ${primaryStd ? `<div class="micro" style="margin-bottom:12px;">隶属于「${esc(primaryStd.name)}」，自动继承全校总存储与标准规范联查。</div>` : ""}
+        <div class="field">
+          <label class="field-label" for="newTeamName">新建设计空间名称</label>
+          <input id="newTeamName" type="text" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="newTeamDesc">说明（选填）</label>
+          <input id="newTeamDesc" type="text" />
+        </div>
+        <hr style="border:0;border-top:1px solid var(--cc-line-1);margin:16px 0;" />
+        <div class="field">
+          <label class="field-label">通过邀请码加入小组设计空间</label>
+          <div class="row-flex">
+            <input id="joinCode" type="text" />
+            <button type="button" id="btnJoinTeam" class="btn sm">加入</button>
+          </div>
+        </div>
+      `,
+      footHtml: `
+        <button type="button" class="btn ghost" id="tCancel">取消</button>
+        <button type="button" class="btn primary" id="tCreate">新建空间</button>
+      `,
+      onMount: (body, foot) => {
+        foot.querySelector("#tCancel").onclick = closeModal;
+        body.querySelector("#btnJoinTeam").onclick = async () => {
+          const code = body.querySelector("#joinCode").value.trim();
+          if (!code) return showToast("请输入邀请码");
+          try {
+            const res = await api.apiCall("/api/collab/teams/join-by-code", "POST", { inviteCode: code });
+            state.activeTeamId = res.team.id;
+            await api.setActiveTeam(state.activeTeamId);
+            closeModal();
+            await loadAllData();
+            showToast(`已加入「${res.team.name}」`);
+          } catch (err) {
+            showToast(err);
+          }
+        };
+        foot.querySelector("#tCreate").onclick = async () => {
+          const name = body.querySelector("#newTeamName").value.trim();
+          const description = body.querySelector("#newTeamDesc").value.trim();
+          if (!name) return showToast("请填写设计空间名称");
+          try {
+            const res = await api.apiCall("/api/collab/teams", "POST", {
+              name,
+              description,
+              ...(primaryStd ? { parentStandardId: primaryStd.id } : {}),
+            });
+            state.activeTeamId = res.team.id;
+            await api.setActiveTeam(state.activeTeamId);
+            closeModal();
+            await loadAllData();
+            showToast(`已新建设计空间「${res.team.name}」`);
+          } catch (err) {
+            showToast(err);
+          }
+        };
+      },
+    });
+  }
+
+  function deriveTitleFromText(content = "", fallback = "未命名条目") {
+    const lines = String(content || "").replace(/\r\n/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return fallback;
+    const first = lines[0].replace(/^#{1,6}\s+/, "").replace(/^[-*]\s+/, "").trim();
+    return (first || fallback).slice(0, 48);
+  }
+
+  function deriveTitleFromUrl(url = "") {
+    try {
+      const u = new URL(String(url).trim());
+      const seg = u.pathname.split("/").filter(Boolean).pop();
+      return (seg ? `${u.hostname}/${decodeURIComponent(seg)}` : u.hostname).slice(0, 48);
+    } catch {
+      return "外部链接";
+    }
+  }
+
+  function openCreateFolderModal(team) {
+    const parentPath = state.currentFolder;
+    openModal({
+      title: "新建文件夹",
+      bodyHtml: `
+        <div class="micro" style="margin-bottom:10px;">位置：${esc(parentPath || "根目录")}</div>
+        <div class="field">
+          <label class="field-label" for="nfName">文件夹名称</label>
+          <input id="nfName" type="text" />
+        </div>
+      `,
+      footHtml: `
+        <button type="button" class="btn ghost" id="nfCancel">取消</button>
+        <button type="button" class="btn primary" id="nfSave">创建</button>
+      `,
+      onMount: (body, foot) => {
+        const inp = body.querySelector("#nfName");
+        setTimeout(() => inp?.focus(), 30);
+        foot.querySelector("#nfCancel").onclick = closeModal;
+        const submit = async () => {
+          const name = inp.value.trim();
+          if (!name) return showToast("请输入文件夹名称");
+          const fullPath = joinFolderPath(parentPath, name);
+          try {
+            await api.apiCall(`/api/collab/teams/${team.id}/folders`, "POST", { action: "create", path: fullPath });
+            closeModal();
+            await refreshActiveTeam();
+            renderShell();
+            showToast(`已创建「${name}」`);
+          } catch (err) {
+            showToast(err);
+          }
+        };
+        foot.querySelector("#nfSave").onclick = submit;
+        inp.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") submit();
+        });
+      },
+    });
+  }
+
+  function openRenameFolderModal(team, folderPath) {
+    const segs = folderPath.split("/");
+    const oldName = segs[segs.length - 1] || folderPath;
+    const parent = segs.slice(0, -1).join("/");
+    openModal({
+      title: "重命名文件夹",
+      bodyHtml: `
+        <div class="field">
+          <label class="field-label" for="rfName">新名称</label>
+          <input id="rfName" type="text" value="${esc(oldName)}" />
+        </div>
+      `,
+      footHtml: `
+        <button type="button" class="btn ghost" id="rfCancel">取消</button>
+        <button type="button" class="btn primary" id="rfSave">保存</button>
+      `,
+      onMount: (body, foot) => {
+        const inp = body.querySelector("#rfName");
+        setTimeout(() => { inp?.focus(); inp?.select(); }, 30);
+        foot.querySelector("#rfCancel").onclick = closeModal;
+        const submit = async () => {
+          const name = inp.value.trim();
+          if (!name) return showToast("请输入新名称");
+          const newPath = joinFolderPath(parent, name);
+          if (newPath === folderPath) return closeModal();
+          try {
+            await api.apiCall(`/api/collab/teams/${team.id}/folders`, "POST", { action: "rename", path: folderPath, newPath });
+            if (state.currentFolder === folderPath) state.currentFolder = newPath;
+            else if (state.currentFolder.startsWith(`${folderPath}/`)) state.currentFolder = `${newPath}${state.currentFolder.slice(folderPath.length)}`;
+            closeModal();
+            await refreshActiveTeam();
+            renderShell();
+            showToast("文件夹已重命名");
+          } catch (err) {
+            showToast(err);
+          }
+        };
+        foot.querySelector("#rfSave").onclick = submit;
+        inp.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") submit();
+        });
+      },
+    });
+  }
+
+  function openMoveAssetsModal(team, assetIds, initialFolder = "") {
+    const allFolders = getAllTeamFolders(team);
+    let selectedFolder = normalizeFolderPath(initialFolder);
+    const renderMove = () => {
+      const options = ["", ...allFolders];
+      openModal({
+        title: assetIds.length > 1 ? `移动 ${assetIds.length} 个文件` : "移动到文件夹",
+        bodyHtml: `
+          <div class="field">
+            <label class="field-label">选择目标目录</label>
+            <div class="chip-group">
+              ${options
+                .map((fp) => `<button type="button" class="chip ${selectedFolder === fp ? "active" : ""}" data-mv-folder="${esc(fp)}">${esc(fp || "根目录")}</button>`)
+                .join("")}
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="mvCustom">或输入新目录路径（选填）</label>
+            <input id="mvCustom" type="text" value="" />
+          </div>
+        `,
+        footHtml: `
+          <button type="button" class="btn ghost" id="mvCancel">取消</button>
+          <button type="button" class="btn primary" id="mvOk">移动</button>
+        `,
+        onMount: (body, foot) => {
+          foot.querySelector("#mvCancel").onclick = closeModal;
+          body.querySelectorAll("[data-mv-folder]").forEach((btn) => {
+            btn.onclick = () => {
+              selectedFolder = btn.dataset.mvFolder;
+              renderMove();
+            };
+          });
+          foot.querySelector("#mvOk").onclick = async () => {
+            const custom = normalizeFolderPath(body.querySelector("#mvCustom").value);
+            const targetFolder = custom || selectedFolder;
+            try {
+              if (assetIds.length === 1) {
+                await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${assetIds[0]}`, "PATCH", { folder: targetFolder });
+              } else {
+                await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/batch`, "POST", {
+                  action: "move",
+                  assetIds,
+                  folder: targetFolder,
+                });
+              }
+              state.selectMode = false;
+              state.selectedAssetIds = [];
+              closeModal();
+              await refreshActiveTeam();
+              renderShell();
+              showToast(`已移动到「${targetFolder || "根目录"}」`);
+            } catch (err) {
+              showToast(err);
+            }
+          };
+        },
+      });
+    };
+    renderMove();
+  }
+
+  function openAssetEditorModal({ team, existing = null, defaultTab = "" }) {
+    const hasStorage = Boolean(team.storage?.configured);
+    const isIterate = Boolean(existing?.id);
+
+    // ---- Iterate Existing Entry (Clean 2-field editorial modal, zero redundant inputs) ----
+    if (isIterate) {
+      let attachedFileMeta = existing?.fileMeta ? { ...existing.fileMeta } : null;
+      const curKind = existing.kind === "workflow" ? "skill" : existing.kind || "doc";
+      openModal({
+        title: `迭代 · ${existing.title}`,
+        wide: true,
+        bodyHtml: `
+          <div class="field">
+            <div class="row-flex" style="margin-bottom:6px;">
+              <label class="field-label" for="aeTitle" style="margin:0;">标题</label>
+              <button type="button" id="btnReplaceFile" class="btn ghost sm">替换文件</button>
+            </div>
+            <input id="aeTitle" type="text" value="${esc(existing.title || "")}" />
+          </div>
+          <div id="aeFileStatus" class="micro" style="margin-bottom:10px;color:var(--cc-silver);display:${attachedFileMeta ? "block" : "none"};">
+            ${attachedFileMeta ? `原件 · ${esc(attachedFileMeta.fileName)} (${fmtSize(attachedFileMeta.sizeBytes)})` : ""}
+          </div>
+          ${
+            curKind === "link"
+              ? `<div class="field">
+                  <label class="field-label" for="aeUrl">链接地址</label>
+                  <input id="aeUrl" type="url" value="${esc(existing.linkMeta?.url || "")}" />
+                </div>`
+              : ""
+          }
+          <div class="field">
+            <label class="field-label" for="aeContent">${curKind === "link" ? "备注（选填）" : "正文"}</label>
+            <textarea id="aeContent" style="min-height:220px;font-family:var(--cc-font-mono);">${esc(existing.content || "")}</textarea>
+          </div>
+        `,
+        footHtml: `
+          <button type="button" class="btn ghost" id="aeCancel">取消</button>
+          <button type="button" class="btn primary" id="aeSave">发布新版</button>
+        `,
+        onMount: (body, foot) => {
+          const fileStatusEl = body.querySelector("#aeFileStatus");
+          body.querySelector("#btnReplaceFile").onclick = async (ev) => {
+            const btn = ev.currentTarget;
+            btn.disabled = true;
+            btn.textContent = "处理中…";
+            try {
+              const parsed = await api.pickAndPrepareFile({ teamId: team.id, hasStorage, multiple: false });
+              if (!parsed) return;
+              if (parsed.text) body.querySelector("#aeContent").value = parsed.text;
+              if (parsed.fileMeta) {
+                attachedFileMeta = parsed.fileMeta;
+                fileStatusEl.style.display = "block";
+                fileStatusEl.textContent = `原件 · ${parsed.fileMeta.fileName} (${fmtSize(parsed.fileMeta.sizeBytes)})`;
+              }
+              showToast(`已载入「${parsed.fileName}」`);
+            } catch (err) {
+              showToast(err);
+            } finally {
+              btn.disabled = false;
+              btn.textContent = "替换文件";
+            }
+          };
+          foot.querySelector("#aeCancel").onclick = closeModal;
+          foot.querySelector("#aeSave").onclick = async () => {
+            const title = body.querySelector("#aeTitle").value.trim() || existing.title;
+            const content = body.querySelector("#aeContent").value;
+            const url = body.querySelector("#aeUrl")?.value.trim() || "";
+            try {
+              await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
+                targetAssetId: existing.id,
+                kind: curKind,
+                folder: existing.folder || "",
+                title,
+                description: existing.description || "",
+                content,
+                ...(attachedFileMeta ? { fileMeta: attachedFileMeta } : {}),
+                ...(curKind === "link" ? { linkMeta: { url } } : {}),
+              });
+              closeModal();
+              await refreshActiveTeam();
+              renderShell();
+              showToast("已发布新版并更新云端 RAG");
+            } catch (err) {
+              showToast(err);
+            }
+          };
+        },
+      });
+      return;
+    }
+
+    // ---- New Upload (Ultra-Minimal: Drop/Pick File or Folder -> Instant Upload into currentFolder) ----
+    let uploadTab = defaultTab || (existing?.title || existing?.content ? "text" : "file"); // "file" | "skill" | "text"
+    let textKind = existing?.kind === "workflow" ? "skill" : existing?.kind === "link" ? "link" : existing?.kind === "skill" ? "skill" : "doc";
+    let prefillContent = existing?.content || (existing?.title ? `# ${existing.title}\n\n` : "");
+
+    const savePreparedFiles = async (items, statusEl) => {
+      if (!items || !items.length) return;
+      if (statusEl) statusEl.textContent = `正在入库 ${items.length} 个文件…`;
+      const { okCount, lastErr } = await ingestPreparedItemsToCloud({ team, items, baseFolder: state.currentFolder });
+      if (okCount > 0) {
+        closeModal();
+        await refreshActiveTeam();
+        renderShell();
+        showToast(okCount > 1 ? `已上传 ${okCount} 个文件并入库云端 RAG` : "已上传并入库云端 RAG");
+      } else if (lastErr) {
+        if (statusEl) statusEl.textContent = "";
+        showToast(lastErr);
+      }
+    };
+
+    const renderUploadModal = () => {
+      let bodyHtml = `
+        <div class="row-flex" style="margin-bottom:14px;">
+          <div class="seg" role="tablist">
+            <button type="button" class="seg-btn ${uploadTab === "file" ? "active" : ""}" data-utab="file">传文件</button>
+            <button type="button" class="seg-btn ${uploadTab === "skill" ? "active" : ""}" data-utab="skill">本机 Skill</button>
+            <button type="button" class="seg-btn ${uploadTab === "text" ? "active" : ""}" data-utab="text">写文本 / 外链</button>
+          </div>
+          ${uploadTab !== "skill" ? `<span class="micro">目录：${esc(state.currentFolder || "根目录")}</span>` : ""}
+        </div>
+      `;
+
+      let footHtml = `<button type="button" class="btn ghost" id="aeCancel">关闭</button>`;
+
+      if (uploadTab === "file") {
+        bodyHtml += `
+          <div id="uploadDropzone" class="dropzone" tabindex="0" role="button" aria-label="点击选择或拖入文件与文件夹">
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            </div>
+            <div class="dropzone-title">拖入文件或整个文件夹，或点击选择</div>
+            <div class="dropzone-sub">保留目录结构并自动入库云端 RAG · 支持 PDF / Word / Markdown / TXT${hasStorage ? " / 任意附件" : ""}</div>
+            <div id="uploadProgress" class="micro" style="color:var(--cc-silver);min-height:16px;"></div>
+          </div>
+        `;
+        footHtml = `
+          <button type="button" class="btn ghost" id="aeCancel">取消</button>
+          <button type="button" class="btn" id="btnPickUploadFolder">选择文件夹</button>
+          <button type="button" class="btn primary" id="btnPickUploadFiles">选择文件</button>
+        `;
+      } else if (uploadTab === "skill") {
+        bodyHtml += `
+          ${
+            !state.localSkills.length
+              ? `<div class="list-box"><div class="empty-state">未在本机全局 Agent 目录扫描到 Skill，可点击下方选择本地 .md 文件直接上传。</div></div>`
+              : `<div class="list-box">
+                  ${state.localSkills
+                    .map(
+                      (s, idx) => `<div class="list-row" style="cursor:default;">
+                        <div class="row-main">
+                          <div class="row-title">${esc(s.title)}</div>
+                          <div class="row-sub">${esc(s.targetLabel)} · ${esc(s.slug)}</div>
+                        </div>
+                        <button type="button" class="btn sm" data-upload-ls="${idx}">上传</button>
+                      </div>`
+                    )
+                    .join("")}
+                </div>`
+          }
+        `;
+        footHtml = `
+          <button type="button" class="btn sm" id="lsBrowse" style="margin-right:auto;">选择本地文件</button>
+          <button type="button" class="btn ghost" id="aeCancel">关闭</button>
+        `;
+      } else {
+        bodyHtml += `
+          <div class="chip-group" style="margin-bottom:12px;">
+            ${[
+              ["doc", "文档"],
+              ["link", "外链"],
+              ["skill", "Skill"],
+            ]
+              .map(([k, lbl]) => `<button type="button" class="chip ${textKind === k ? "active" : ""}" data-tkind="${k}">${lbl}</button>`)
+              .join("")}
+          </div>
+          ${
+            textKind === "link"
+              ? `<div class="field">
+                  <label class="field-label" for="aeUrl">链接地址</label>
+                  <input id="aeUrl" type="url" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="aeContent">说明（选填）</label>
+                  <input id="aeContent" type="text" />
+                </div>`
+              : `<div class="field">
+                  <label class="field-label" for="aeContent">正文（首行自动作为标题）</label>
+                  <textarea id="aeContent" style="min-height:200px;font-family:var(--cc-font-mono);">${esc(prefillContent)}</textarea>
+                </div>`
+          }
+        `;
+        footHtml = `
+          <button type="button" class="btn ghost" id="aeCancel">取消</button>
+          <button type="button" class="btn primary" id="aeSave">上传</button>
+        `;
+      }
+
+      openModal({
+        title: "上传到知识库",
+        wide: uploadTab === "text",
+        bodyHtml,
+        footHtml,
+        onMount: (body, foot) => {
+          foot.querySelector("#aeCancel").onclick = closeModal;
+
+          body.querySelectorAll("[data-utab]").forEach((btn) => {
+            btn.onclick = async () => {
+              uploadTab = btn.dataset.utab;
+              if (uploadTab === "skill") await refreshLocalSkills();
+              renderUploadModal();
+            };
+          });
+
+          if (uploadTab === "file") {
+            const dz = body.querySelector("#uploadDropzone");
+            const prog = body.querySelector("#uploadProgress");
+            const triggerPick = async () => {
+              prog.textContent = "正在读取并上传…";
+              try {
+                const items = await api.pickAndPrepareFile({ teamId: team.id, hasStorage, multiple: true });
+                if (!items) { prog.textContent = ""; return; }
+                await savePreparedFiles(items, prog);
+              } catch (err) {
+                prog.textContent = "";
+                showToast(err);
+              }
+            };
+            const triggerPickFolder = async () => {
+              prog.textContent = "正在扫描文件夹并上传…";
+              try {
+                const items = await api.pickFolderAndPrepare({ teamId: team.id, hasStorage });
+                if (!items) { prog.textContent = ""; return; }
+                if (!items.length) { prog.textContent = ""; return showToast("所选文件夹内没有可上传的文件"); }
+                await savePreparedFiles(items, prog);
+              } catch (err) {
+                prog.textContent = "";
+                showToast(err);
+              }
+            };
+            dz.onclick = triggerPick;
+            foot.querySelector("#btnPickUploadFiles").onclick = triggerPick;
+            foot.querySelector("#btnPickUploadFolder").onclick = triggerPickFolder;
+            dz.addEventListener("dragover", (ev) => {
+              ev.preventDefault();
+              dz.classList.add("over");
+            });
+            dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+            dz.addEventListener("drop", async (ev) => {
+              ev.preventDefault();
+              dz.classList.remove("over");
+              const dropped = [...(ev.dataTransfer?.files || [])]
+                .map((f) => api.getPathForFile(f))
+                .filter(Boolean);
+              if (!dropped.length) return showToast("未读取到有效本地路径");
+              prog.textContent = `正在处理 ${dropped.length} 个项目…`;
+              try {
+                const items = await api.prepareFilePaths({ filePaths: dropped, teamId: team.id, hasStorage });
+                if (!items.length) { prog.textContent = ""; return showToast("未发现可上传的文件"); }
+                await savePreparedFiles(items, prog);
+              } catch (err) {
+                prog.textContent = "";
+                showToast(err);
+              }
+            });
+          } else if (uploadTab === "skill") {
+            body.querySelectorAll("[data-upload-ls]").forEach((btn) => {
+              btn.onclick = async () => {
+                const s = state.localSkills[Number(btn.dataset.uploadLs)];
+                if (!s) return;
+                btn.disabled = true;
+                btn.textContent = "上传中…";
+                try {
+                  await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
+                    kind: "skill",
+                    title: s.title,
+                    description: s.description || "",
+                    content: s.content,
+                  });
+                  closeModal();
+                  await refreshActiveTeam();
+                  renderShell();
+                  showToast(`已上传 Skill「${s.title}」`);
+                } catch (err) {
+                  btn.disabled = false;
+                  btn.textContent = "上传";
+                  showToast(err);
+                }
+              };
+            });
+            foot.querySelector("#lsBrowse").onclick = async () => {
+              try {
+                const picked = await api.pickLocalSkillFile();
+                if (!picked) return;
+                await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
+                  kind: "skill",
+                  title: picked.title,
+                  description: picked.description || "",
+                  content: picked.content,
+                });
+                closeModal();
+                await refreshActiveTeam();
+                renderShell();
+                showToast(`已上传 Skill「${picked.title}」`);
+              } catch (err) {
+                showToast(err);
+              }
+            };
+          } else {
+            body.querySelectorAll("[data-tkind]").forEach((btn) => {
+              btn.onclick = () => {
+                prefillContent = body.querySelector("#aeContent")?.value || prefillContent;
+                textKind = btn.dataset.tkind;
+                renderUploadModal();
+              };
+            });
+            foot.querySelector("#aeSave").onclick = async () => {
+              const content = body.querySelector("#aeContent").value.trim();
+              const url = body.querySelector("#aeUrl")?.value.trim() || "";
+              if (textKind === "link") {
+                if (!url) return showToast("请填写链接地址");
+              } else if (!content) {
+                return showToast("请填写正文内容");
+              }
+              const title =
+                textKind === "link"
+                  ? (content ? content.slice(0, 48) : deriveTitleFromUrl(url))
+                  : deriveTitleFromText(content);
+              try {
+                await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
+                  kind: textKind,
+                  folder: textKind === "skill" ? "" : state.currentFolder,
+                  title,
+                  description: "",
+                  content,
+                  ...(textKind === "link" ? { linkMeta: { url } } : {}),
+                });
+                closeModal();
+                await refreshActiveTeam();
+                renderShell();
+                showToast("已上传并入库云端 RAG");
+              } catch (err) {
+                showToast(err);
+              }
+            };
+          }
+        },
+      });
+    };
+
+    renderUploadModal();
+  }
+
+  async function openAssetHistoryModal(team, asset, isAdmin) {
+    let hist = [];
+    try {
+      const res = await api.apiCall(`/api/collab/teams/${team.id}/assets/${asset.id}/history`);
+      hist = res.versions || [];
+    } catch (err) {
+      return showToast(err);
+    }
+    openModal({
+      title: `历史版本：${asset.title}`,
+      wide: true,
+      bodyHtml: `
+        <div class="list-box">
+          ${hist
+            .slice()
+            .reverse()
+            .map(
+              (v) => `<div class="list-row">
+                <div class="row-main">
+                  <div class="row-title tabular">v${v.version} · ${esc(v.changeNote || "版本迭代")}</div>
+                  <div class="row-sub tabular">${esc(v.authorName || "")} · ${fmtDate(v.createdAt)}</div>
+                </div>
+                <div class="row-right">
+                  ${isAdmin && v.version !== asset.version ? `<button type="button" class="btn sm" data-rev-ver="${v.version}">恢复此版</button>` : `<span class="micro">当前</span>`}
+                </div>
+              </div>`
+            )
+            .join("")}
+        </div>
+      `,
+      footHtml: `<button type="button" class="btn" id="hClose">关闭</button>`,
+      onMount: (body, foot) => {
+        foot.querySelector("#hClose").onclick = closeModal;
+        body.querySelectorAll("[data-rev-ver]").forEach((btn) => {
+          btn.onclick = async () => {
+            await api.apiCall(`/api/collab/teams/${team.id}/assets/${asset.id}/revert`, "POST", { targetVersion: Number(btn.dataset.revVer) });
+            closeModal();
+            await refreshActiveTeam();
+            renderMainContent();
+            showToast("已恢复到指定版本");
+          };
+        });
+      },
+    });
+  }
+
+  async function openRagInsightsModal(team, canWrite = true) {
+    let data = null;
+    try {
+      data = await api.apiCall(`/api/collab/teams/${team.id}/rag/insights`);
+    } catch (err) {
+      return showToast(err);
+    }
+    const st = data.status || state.activeTeamRagStatus || {};
+    const zeroHits = data.zeroHitQueries || [];
+    const recent = data.recentQueries || [];
+
+    openModal({
+      title: "检索日志与知识盲区",
+      wide: true,
+      bodyHtml: `
+        <div class="row-flex" style="margin-bottom:12px;">
+          <div class="micro tabular">
+            引擎：${st.embeddingConfigured ? `混合语义 (${esc(st.embeddingModel || "Embedding")})` : "BM25 关键词"} ·
+            向量覆盖 ${st.embeddedChunks || 0}/${st.totalChunks || 0} 片段 ·
+            累计检索 ${data.totalSearches || 0} 次
+          </div>
+          ${canWrite && st.embeddingConfigured ? `<button type="button" id="btnWarmVecs" class="btn sm">预热向量</button>` : ""}
+        </div>
+
+        <div class="section-bar" style="margin-bottom:8px;">
+          <span style="font-weight:600;font-size:13px;">知识盲区（0 命中查询）</span>
+          <span class="micro tabular">${zeroHits.length} 条</span>
+        </div>
+        <div class="list-box" style="margin-bottom:16px;">
+          ${
+            !zeroHits.length
+              ? `<div class="empty-state">暂无未命中记录，知识库覆盖良好。</div>`
+              : zeroHits
+                  .map(
+                    (z) => `<div class="list-row" style="cursor:default;">
+                      <div class="row-main">
+                        <div class="row-title">${esc(z.query)}</div>
+                        <div class="row-sub tabular">搜过 ${z.count} 次 · 来源 ${z.source === "mcp" ? "外部 Agent" : "侧栏"} · ${fmtDate(z.lastAt)}</div>
+                      </div>
+                      ${canWrite ? `<button type="button" class="btn sm" data-fill-gap="${esc(z.query)}">去补充</button>` : ""}
+                    </div>`
+                  )
+                  .join("")
+          }
+        </div>
+
+        <div class="section-bar" style="margin-bottom:8px;">
+          <span style="font-weight:600;font-size:13px;">最近检索记录</span>
+          <span class="micro tabular">${recent.length} 条</span>
+        </div>
+        <div class="list-box">
+          ${
+            !recent.length
+              ? `<div class="empty-state">尚无检索记录。</div>`
+              : recent
+                  .map(
+                    (r) => `<div class="list-row" style="cursor:default;">
+                      <div class="row-main">
+                        <div class="row-title">${esc(r.query)}</div>
+                        <div class="row-sub tabular">${r.source === "mcp" ? "外部 Agent" : "侧栏"} · ${r.mode === "hybrid" ? "混合" : "BM25"} · ${fmtDate(r.createdAt)}</div>
+                      </div>
+                      <span class="micro tabular">${r.hitCount > 0 ? `命中 ${r.hitCount}` : "未命中"}</span>
+                    </div>`
+                  )
+                  .join("")
+          }
+        </div>
+      `,
+      footHtml: `<button type="button" class="btn" id="riClose">关闭</button>`,
+      onMount: (body, foot) => {
+        foot.querySelector("#riClose").onclick = closeModal;
+        body.querySelector("#btnWarmVecs")?.addEventListener("click", async (ev) => {
+          const btn = ev.currentTarget;
+          btn.disabled = true;
+          btn.textContent = "计算中…";
+          try {
+            const updated = await api.apiCall(`/api/collab/teams/${team.id}/rag/reindex`, "POST", {});
+            state.activeTeamRagStatus = updated;
+            showToast(`向量已同步（${updated.embeddedChunks}/${updated.totalChunks} 片段）`);
+            openRagInsightsModal(team);
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = "预热向量";
+            showToast(err);
+          }
+        });
+        body.querySelectorAll("[data-fill-gap]").forEach((btn) => {
+          btn.onclick = () => {
+            const topic = btn.dataset.fillGap;
+            closeModal();
+            openAssetEditorModal({ team, existing: { kind: "doc", title: topic, description: "", content: "" } });
+          };
+        });
+      },
+    });
+  }
+
+  // ---- Wire Global Controls ----
+  $("btnPin").onclick = () => api.dockControl("toggle-pin");
+  $("btnMaximize").onclick = () => api.dockControl("toggle-maximize");
+  $("btnMinimize").onclick = () => api.dockControl("minimize");
+  $("btnHideTray").onclick = () => api.dockControl("hide-tray");
+  $("modalClose").onclick = closeModal;
+
+  const doLogout = async () => {
+    await api.logout();
+    state.user = null;
+    state.teams = [];
+    state.activeTeamId = "";
+    state.activeTeamDetail = null;
+    state.activeTeamRagStatus = null;
+    state.ragQuery = "";
+    state.ragResult = null;
+    state.patTokens = [];
+    state.latestGeneratedToken = "";
+    state.activeView = "cloud";
+    state.activeLibraryTab = "files";
+    resetFolderSelectionState();
+    renderAuth();
+    showToast("已退出登录");
+  };
+  $("btnLogout").onclick = doLogout;
+
+  $("btnSendCode").onclick = async () => {
+    const email = $("authEmail").value.trim();
+    if (!email) return showToast("请输入邮箱地址");
+    try {
+      $("btnSendCode").disabled = true;
+      await api.sendCode(email);
+      showToast("验证码已发送至邮箱");
+      let left = 60;
+      const t = setInterval(() => {
+        left--;
+        if (left <= 0) {
+          clearInterval(t);
+          $("btnSendCode").disabled = false;
+          $("btnSendCode").textContent = "发验证码";
+        } else {
+          $("btnSendCode").textContent = `${left}s`;
+        }
+      }, 1000);
+    } catch (err) {
+      $("btnSendCode").disabled = false;
+      $("authErr").textContent = cleanErr(err);
+    }
+  };
+
+  $("tabLogin").onclick = () => { state.authMode = "login"; renderAuth(); };
+  $("tabRegister").onclick = () => { state.authMode = "register"; renderAuth(); };
+  $("btnAuthSubmit").onclick = async () => {
+    $("authErr").textContent = "";
+    const username = $("authUser").value.trim();
+    const password = $("authPass").value;
+    const displayName = $("authNick").value.trim();
+    const email = $("authEmail").value.trim();
+    const code = $("authCode").value.trim();
+    try {
+      if (state.authMode === "register") {
+        await api.register({ username, password, displayName, email, code });
+      } else {
+        await api.login({ username, password });
+      }
+      state.activeView = "cloud";
+      await loadAllData();
+      showToast("登录成功");
+    } catch (err) {
+      $("authErr").textContent = cleanErr(err);
+    }
+  };
+
+  document.querySelectorAll(".sidebar [data-side-view]").forEach((row) => {
+    row.onclick = async () => {
+      state.activeView = row.dataset.sideView;
+      if (state.activeView === "mcp") await Promise.all([refreshPatTokens(), refreshMcpClients()]);
+      renderShell();
+    };
+  });
+
+  $("btnRefreshAll").onclick = async () => {
+    await Promise.all([refreshActiveTeam(), refreshPatTokens(), refreshLocalSkills(), refreshMcpClients()]);
+    renderShell();
+    showToast("已刷新");
+  };
+
+  $("btnSideAddTeam").onclick = openCreateOrJoinTeamModal;
+
+  api.onDockState((d) => {
+    Object.assign(state, d);
+    applyDockUiState();
+  });
+
+  api.onPollTick(async () => {
+    if (!state.user) return;
+    await refreshActiveTeam();
+    if (state.activeView === "cloud") renderShell();
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && $("modalMask").classList.contains("open")) {
+      closeModal();
+    }
+  });
+
+  loadAllData();
+})();

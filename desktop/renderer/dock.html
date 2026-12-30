@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QUT-ARAG</title>
+  <link rel="stylesheet" href="./dock.css" />
+</head>
+<body>
+  <!-- Main Frameless Window Shell -->
+  <div id="appShell" class="app-shell">
+    <header class="titlebar">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+            <circle cx="9.5" cy="12" r="5.5" stroke="#DCE4EE" stroke-width="2.1"/>
+            <circle cx="14.5" cy="12" r="5.5" stroke="#7FA6C9" stroke-width="2.1"/>
+          </svg>
+        </span>
+        <span class="brand-name">QUT-ARAG</span>
+      </div>
+      <div class="title-controls">
+        <button type="button" id="btnRefreshAll" class="icon-btn" title="刷新云端数据" aria-label="刷新云端数据">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <button type="button" id="btnPin" class="icon-btn" title="置顶窗口" aria-label="置顶窗口">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 17v5M7 4h10l-1 6 3 3H5l3-3-1-6z"/></svg>
+        </button>
+        <button type="button" id="btnMaximize" class="icon-btn" title="最大化" aria-label="最大化">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+        </button>
+        <button type="button" id="btnMinimize" class="icon-btn" title="最小化" aria-label="最小化">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button type="button" id="btnHideTray" class="icon-btn" title="隐藏到系统托盘" aria-label="隐藏到系统托盘">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Auth View -->
+    <section id="authView" class="auth-wrap" style="display:none;">
+      <div class="auth-card">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+            <circle cx="9.5" cy="12" r="5.5" stroke="#DCE4EE" stroke-width="2.1"/>
+            <circle cx="14.5" cy="12" r="5.5" stroke="#7FA6C9" stroke-width="2.1"/>
+          </svg>
+        </span>
+        <h1 class="auth-title">QUT-ARAG</h1>
+        <div style="margin-bottom:16px;">
+          <div class="seg" role="tablist">
+            <button type="button" class="seg-btn active" id="tabLogin">登录</button>
+            <button type="button" class="seg-btn" id="tabRegister">注册</button>
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="authUser">账号</label>
+          <input id="authUser" type="text" autocomplete="username" />
+        </div>
+        <div class="field" id="authEmailWrap" style="display:none;">
+          <label class="field-label" for="authEmail">邮箱</label>
+          <div class="row-flex">
+            <input id="authEmail" type="text" autocomplete="email" />
+            <button type="button" id="btnSendCode" class="btn sm">发验证码</button>
+          </div>
+        </div>
+        <div class="field" id="authCodeWrap" style="display:none;">
+          <label class="field-label" for="authCode">邮箱验证码</label>
+          <input id="authCode" type="text" />
+        </div>
+        <div class="field" id="authNickField" style="display:none;">
+          <label class="field-label" for="authNick">显示名称</label>
+          <input id="authNick" type="text" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="authPass">密码</label>
+          <input id="authPass" type="password" autocomplete="current-password" />
+        </div>
+        <div id="authErr" class="micro" style="color:var(--cc-err);margin-bottom:8px;min-height:16px;"></div>
+        <button type="button" id="btnAuthSubmit" class="btn primary" style="width:100%;">登录</button>
+      </div>
+    </section>
+
+    <!-- Main Logged-In Shell -->
+    <div id="mainShell" class="body-shell" style="display:none;">
+      <!-- Left Sidebar (Expanded Mode) -->
+      <aside class="sidebar">
+        <div class="side-group">
+          <div class="side-org-head" id="sideOrgHead">
+            <div id="sideOrgName" class="side-org-name">空间工作台</div>
+            <div id="sideOrgSub" class="micro">全员标准底座与设计空间</div>
+          </div>
+
+          <div id="sideStandardList" style="margin-bottom:8px;"></div>
+
+          <div class="side-sub-tree">
+            <div class="side-head" style="padding-left:10px;">
+              <span>我的设计空间</span>
+              <button type="button" id="btnSideAddTeam" class="btn ghost sm" style="height:22px;padding:0 8px;font-size:11px;" title="新建或加入设计空间">+ 新建</button>
+            </div>
+            <div id="sideTeamList"></div>
+          </div>
+        </div>
+
+        <div class="side-group">
+          <div class="side-head"><span>工作台</span></div>
+          <div class="nav-row" id="navCloud" data-side-view="cloud"><span class="nav-row-title">云端知识库</span></div>
+          <div class="nav-row" id="navMcpSetup" data-side-view="mcp"><span class="nav-row-title">MCP 接入</span></div>
+          <div class="nav-row" id="navStorage" data-side-view="storage"><span class="nav-row-title">总存储设置</span></div>
+        </div>
+
+        <div class="side-footer">
+          <div style="min-width:0;">
+            <div id="sideUserName" class="nav-row-title" style="font-weight:500;">—</div>
+            <div class="micro">快捷键 Alt+Shift+T</div>
+          </div>
+          <button type="button" id="btnLogout" class="btn ghost sm">退出</button>
+        </div>
+      </aside>
+
+      <!-- Main Right Pane -->
+      <main class="main-pane">
+        <div id="mainContent" class="pane-scroll"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Reusable Dark Modal -->
+  <div id="modalMask" class="modal-mask">
+    <div id="modalPanel" class="modal-panel">
+      <div class="modal-head">
+        <h3 id="modalTitle" class="page-title">标题</h3>
+        <button type="button" id="modalClose" class="icon-btn" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFoot" class="modal-foot"></div>
+    </div>
+  </div>
+
+  <div id="toast" role="status" class="toast"></div>
+  <script src="./dock.js"></script>
+</body>
+</html>

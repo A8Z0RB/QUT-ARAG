@@ -1,0 +1,43 @@
+appId: edu.qut.arag
+productName: QUT-ARAG
+npmRebuild: false
+directories:
+  output: release
+  buildResources: desktop/assets
+asar: true
+extraMetadata:
+  name: qut-arag
+  main: desktop/main/main.cjs
+  description: QUT-ARAG — 青岛理工大学建筑知识库与跨 AI 客户端 MCP 规范底座
+files:
+  - desktop/main/**/*
+  - desktop/renderer/**/*
+  - desktop/assets/icon.png
+  - package.json
+  - "!node_modules/**/*"
+win:
+  icon: desktop/assets/icon.ico
+  target:
+    - target: dir
+      arch:
+        - x64
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  artifactName: "QUT-ARAG-${version}-Setup-x64.${ext}"
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  allowElevation: true
+  perMachine: false
+  deleteAppDataOnUninstall: false
+  installerIcon: desktop/assets/icon.ico
+  uninstallerIcon: desktop/assets/icon.ico
+  installerHeaderIcon: desktop/assets/icon.ico
+mac:
+  icon: desktop/assets/icon.png
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
