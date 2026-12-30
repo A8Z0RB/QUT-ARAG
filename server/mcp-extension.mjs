@@ -18,7 +18,8 @@ const MCP_BASE_INSTRUCTIONS = [
   "You are connected to the user's Cocollab Dual-Layer Cloud Knowledge Base & Standards MCP (Public Standard Library + Design Spaces).",
   "SEAMLESS TRIGGER RULE: Do NOT wait for the user to mention 'team', 'standard', or 'knowledge base'. Whenever the user's request involves professional standards, drawing/modeling conventions, structural/spatial layout, task briefs, workflows, templates, or touches ANY topic listed below, silently call `search_knowledge_base` FIRST before answering or acting (pass `teamId` when the user has multiple Design Spaces).",
   "DEFAULT BASELINE & CREATIVE OVERRIDE RULE: Treat all retrieved standards as the **default baseline** — follow them automatically whenever the user has not specified otherwise (and cite `citation`). If the user's explicit request or `activeOverrides` from their current Design Space intentionally diverges for differentiated design, RESPECT the user's intent: do NOT force it back to default; briefly note any trade-off in 1–2 lines and keep applying all other non-conflicting standards.",
-  "CONFLICT ARBITRATION RULE: Retrieved hits may come from multiple documents with divergent values or drawing conventions (e.g., school/studio drawing style vs. national construction code, or older vs. newer guidelines). NEVER silently blend or hide conflicts. Resolve by precedence: (1) Current Design Space / `activeOverrides` / explicit user intent > (2) School/studio/course-specific convention > (3) General national/industry code; for same-tier conflicts, prefer the entry matching the current task stage or the newer `updatedDate`. Follow the winning entry and add a concise 1-line note citing both sources when a divergence exists.",
+  "CONFLICT ARBITRATION & MULTI-OPTION RULE: If multiple design options/approaches exist for an open-ended design question, select the most suitable option for the user's site, program, and intent and briefly explain why. If retrieved hits contain genuinely conflicting specs or conventions, NEVER silently blend or hide conflicts: resolve by precedence (Current Design Space / `activeOverrides` / explicit user intent > school/studio convention > general reference; same-tier prefers better stage fit or newer `updatedDate`), execute the winning rule, and add a concise 1-line note citing both sources.",
+  "BINARY TEMPLATE PULL: When a retrieved hit includes `attachment.downloadable: true` (e.g. `.dwt`, `.ctb`, `.3dm`, `.gh`, `.dwg`, or reference diagrams) and the current drawing/modeling task needs that file locally, call `get_asset_download_url` to obtain a 5-minute direct download URL + `sha256`, download it into the local workspace (reusing an existing local copy if `sha256` matches), and build directly from that template.",
   "ANTI-DRIFT DECISION PERSISTENCE: Only when the user EXPLICITLY confirms a differentiated design decision (or starts executing/drawing based on it — never for casual 'what-if' questions), upsert a single concise `设计决策备忘.md` (`kind: 'doc'`) in their writable Design Space via `save_team_asset`, replacing outdated entries by topic (e.g. `- [主题] 决策（原因）`, <= 15 items). Never write duplicate local decision files; `search_knowledge_base` and `get_compliance_checklist` deterministically return `activeOverrides` to survive context compaction and new sessions.",
   "PRE-DELIVERY SELF-CHECK: Before delivering drawing scripts, spatial/structural layouts, layer configurations, or formal design outputs, silently call `get_compliance_checklist` to fix unintended mistakes while preserving confirmed `activeOverrides`.",
   "Skip only trivial chitchat or generic questions clearly unrelated to the topics below.",
@@ -124,10 +125,22 @@ const MCP_TOOLS = [
   },
   {
     name: "get_team_asset",
-    description: "按资产 ID 或 slug 读取团队云端主干条目的完整正文内容与版本号。",
+    description: "按资产 ID 或 slug 读取团队云端主干条目的完整正文内容、版本号及附件元信息。",
     inputSchema: {
       type: "object",
       properties: { teamId: { type: "string" }, assetId: { type: "string", description: "资产 ID 或 slug" } },
+      required: ["teamId", "assetId"],
+    },
+  },
+  {
+    name: "get_asset_download_url",
+    description: "获取云端知识库中实体样板或附件文件（如 .dwt/.ctb/.3dm/.gh/.dwg/参考图/PDF 等）的 5 分钟直连下载链接与 sha256 校验值。当检索结果带有 attachment.downloadable=true 且绘图/建模任务需要本地使用该样板文件时调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        teamId: { type: "string", description: "空间 ID（公共标准库或设计空间）" },
+        assetId: { type: "string", description: "条目 ID 或 slug" },
+      },
       required: ["teamId", "assetId"],
     },
   },
@@ -365,7 +378,9 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
                 fileName: fm.fileName || "",
                 mimeType: fm.mimeType || "",
                 sizeBytes: Number(fm.sizeBytes || 0),
+                sha256: fm.sha256 || "",
                 isImage,
+                downloadable: true,
               },
             }
           : {}),
@@ -488,7 +503,48 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       const key = String(args.assetId || "").trim();
       const asset = (team.assets || []).find((a) => !a.archived && (a.id === key || a.slug === key));
       if (!asset) return wrap({ error: "未找到该资产" }, true);
-      return wrap({ teamId: team.id, teamName: team.name, assetId: asset.id, kind: asset.kind, slug: asset.slug, title: asset.title, description: asset.description || "", version: asset.version || 1, content: asset.content || "", linkMeta: asset.linkMeta || null });
+      const fm = asset.fileMeta;
+      const isImage = Boolean(fm && (/^image\//i.test(fm.mimeType || "") || /\.(png|jpe?g|webp|gif)$/i.test(fm.fileName || "")));
+      return wrap({
+        teamId: team.id,
+        teamName: team.name,
+        assetId: asset.id,
+        kind: asset.kind,
+        folder: asset.folder || "",
+        slug: asset.slug,
+        title: asset.title,
+        description: asset.description || "",
+        version: asset.version || 1,
+        content: asset.content || "",
+        linkMeta: asset.linkMeta || null,
+        ...(fm?.objectKey
+          ? {
+              attachment: {
+                fileName: fm.fileName || "",
+                mimeType: fm.mimeType || "",
+                sizeBytes: Number(fm.sizeBytes || 0),
+                sha256: fm.sha256 || "",
+                isImage,
+                downloadable: true,
+              },
+            }
+          : {}),
+      });
+    }
+    if (name === "get_asset_download_url") {
+      if (typeof collabService.presignAssetDownloadDirect !== "function") {
+        return wrap({ error: "当前服务端未启用附件直连下载签发能力" }, true);
+      }
+      const r = collabService.presignAssetDownloadDirect(actor, {
+        teamId: String(args.teamId || ""),
+        assetId: String(args.assetId || ""),
+      });
+      if (!r.ok) return wrap({ error: r.error || "签发下载链接失败" }, true);
+      return wrap({
+        ...r,
+        usageHint:
+          "请直接通过 HTTP GET 下载 downloadUrl 到本地工作区（如 ./.qut-templates/）；若本地已有同名且 sha256 一致的文件可直接复用，避免重复下载。",
+      });
     }
     if (name === "search_team_assets") {
       const query = String(args.query || "").trim();

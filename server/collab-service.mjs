@@ -4194,6 +4194,62 @@ export function createCollabService({
     return { ok: true, deleted: true, revision: team.revision, team };
   }
 
+  function presignAssetDownloadDirect(actor, { teamId, assetId } = {}) {
+    const r = getTeamRawForActor(actor, String(teamId || "").trim());
+    if (r.error || !r.team) return { ok: false, error: r.error || "无权访问该空间" };
+    const team = r.team;
+    const key = String(assetId || "").trim();
+    const asset = (team.assets || []).find((a) => !a.archived && (a.id === key || a.slug === key));
+    if (!asset) return { ok: false, error: "未找到该条目" };
+    const fm = asset.fileMeta;
+    const objectKey = String(fm?.objectKey || "").trim();
+    if (!objectKey) return { ok: false, error: "该条目不包含可下载的实体附件" };
+    const expectedPrefix = `cocollab/teams/${team.id}/`;
+    if (!objectKey.startsWith(expectedPrefix)) return { ok: false, error: "无权访问该对象键" };
+
+    const { storage: effStorage } = resolveEffectiveStorage(team);
+    if (!effStorage?.endpoint || !effStorage?.secretEnc) {
+      return { ok: false, error: "尚未配置对象存储服务" };
+    }
+    const fileName = sanitizeFileName(fm.fileName || path.basename(objectKey));
+    const baseInfo = {
+      ok: true,
+      teamId: team.id,
+      teamName: team.name,
+      assetId: asset.id,
+      title: asset.title,
+      version: asset.version || 1,
+      fileName,
+      mimeType: fm.mimeType || "application/octet-stream",
+      sizeBytes: Number(fm.sizeBytes || 0),
+      sha256: fm.sha256 || "",
+      expiresInSec: 300,
+    };
+
+    if (effStorage.mode === "webdav") {
+      const proxyUrl = `/client-api/collab/teams/${encodeURIComponent(team.id)}/files/webdav-download?key=${encodeURIComponent(objectKey)}&name=${encodeURIComponent(fileName)}`;
+      return { ...baseInfo, mode: "webdav_proxy", downloadUrl: proxyUrl };
+    }
+    if (effStorage.publicBaseUrl) {
+      const cleanKey = objectKey.split("/").map(encodeURIComponent).join("/");
+      return { ...baseInfo, mode: "s3", downloadUrl: `${effStorage.publicBaseUrl}/${cleanKey}` };
+    }
+    const secretAccessKey = decryptSecret(effStorage.secretEnc, storageKeyBuf);
+    const downloadUrl = presignS3Url({
+      method: "GET",
+      endpoint: effStorage.endpoint,
+      bucket: effStorage.bucket,
+      region: effStorage.region,
+      accessKeyId: effStorage.accessKeyId,
+      secretAccessKey,
+      objectKey,
+      expiresSec: 300,
+      pathStyle: effStorage.pathStyle !== false,
+      responseDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+    });
+    return { ...baseInfo, mode: "s3", downloadUrl };
+  }
+
   return {
     handleRequest,
     teamModelApi,
@@ -4202,6 +4258,7 @@ export function createCollabService({
     listTeamsForActor,
     listStandardTeamsRaw,
     getTeamRawForActor,
+    presignAssetDownloadDirect,
     proposeAssetUpdateDirect,
     proposeNewAssetDirect,
     upsertAssetDirect,

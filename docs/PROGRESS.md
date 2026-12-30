@@ -26,13 +26,13 @@
 - [x] **默认基线 + 创意优先 + 防压缩漂移**：取消人工硬/软分类，新增 `get_compliance_checklist` 自检工具与确定性 `activeOverrides`（`设计决策备忘.md`）置顶机制，防止上下文压缩丢失同学差异化设计。
 - [x] **独立项目治理（QUT-ARAG）**：完成 `f:\api\qut-arag\` 独立工程结构、AI 记忆库文档、独立测试与 `QUT-ARAG.exe` 打包体系。
 - [x] **Phase A 检索精度与冲突仲裁升级**：Markdown 表格整块保留/超大表重复表头分页、建筑规范条款号章节路径标注、SiliconFlow `BAAI/bge-reranker-v2-m3` 精排与缓存回退、以及基于 `citation` + `conflictArbitrationRule` 的多资料冲突仲裁机制。
-- [x] **Phase B 图纸多模态与冲突体检升级**：上传图片自动调用 VLM（`Qwen/Qwen2.5-VL-7B-Instruct`）生成结构化 Markdown 图注进入 Hybrid RAG（异常降级不阻塞上传），检索结果附带 `attachment.isImage` 元信息；详情页新增一键「冲突检测」排查跨文档数值与画法出入。
+- [x] **Phase B 图纸多模态、冲突体检与样板拉取升级**：上传图片自动调用 VLM（`Qwen/Qwen2.5-VL-7B-Instruct`）生成结构化 Markdown 图注进入 Hybrid RAG（异常降级不阻塞上传）；详情页新增一键「冲突检测」排查跨文档数值与画法出入；MCP 新增 `get_asset_download_url` 支持 Agent 按需直连拉取 `.dwt/.ctb/.3dm/.gh` 等二进制样板并按 `sha256` 缓存复用。
 
 ---
 
 ## 三、质量门禁清单
 
-- 服务端 RAG / 目录 / 双层联查 / `activeOverrides` / 表格切分 / Rerank / 冲突仲裁 / VLM 图注 / 跨文档冲突体检单测：`server/rag-engine.test.mjs`（15/15 通过）
+- 服务端 RAG / 目录 / 双层联查 / `activeOverrides` / 表格切分 / Rerank / 冲突仲裁 / VLM 图注 / 冲突体检 / 样板拉取单测：`server/rag-engine.test.mjs`（16/16 通过）
 - 客户端契约与 MCP 安装器单测：`desktop/tests/desktop.test.cjs`（3/3 通过）
 - Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（11 视口全部通过，主 CTA ≤ 1、零水平溢出）
 - Windows 完整性级别修复：`scripts/build-win.ps1` 打包后自动执行 `icacls .\release\win-unpacked /setintegritylevel "(OI)(CI)M" /T /Q`，避免继承 `f:\api` 的 `Low Mandatory Level` 导致 SmartScreen 拦截或 Chromium 沙箱报错。

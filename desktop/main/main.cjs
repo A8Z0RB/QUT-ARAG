@@ -770,7 +770,7 @@ function registerIpc() {
     const res = await dialog.showOpenDialog(mainWin, {
       title: "选择要上传到团队知识库的文件",
       filters: [
-        { name: "文档与附件", extensions: ["pdf", "docx", "md", "txt", "json", "yaml", "yml", "csv", "pptx", "xlsx", "png", "jpg", "jpeg", "webp", "zip"] },
+        { name: "文档、图纸与样板", extensions: ["pdf", "docx", "md", "txt", "json", "yaml", "yml", "csv", "pptx", "xlsx", "png", "jpg", "jpeg", "webp", "dwt", "dwg", "dxf", "ctb", "stb", "3dm", "gh", "ghx", "skp", "rvt", "rfa", "ifc", "zip"] },
         { name: "所有文件", extensions: ["*"] },
       ],
       properties: multiple ? ["openFile", "multiSelections"] : ["openFile"],

@@ -731,7 +731,7 @@ test("MCP attaches provenance citations and conflictArbitrationRule when hits sp
 
   try {
     const init = await invoke("/client-api/collab/mcp", "POST", { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    assert.ok(init.json.result.instructions.includes("CONFLICT ARBITRATION RULE"));
+    assert.ok(init.json.result.instructions.includes("CONFLICT ARBITRATION"));
 
     const search = await invoke("/client-api/collab/mcp", "POST", {
       jsonrpc: "2.0",
@@ -893,6 +893,105 @@ test("Phase B: describe-image VLM captioning, image attachment metadata, and cro
     assert.equal(top.divergenceType, "value_diff");
     assert.ok(top.targetValues.includes("0.35mm"));
     assert.ok(top.peerValues.includes("0.50mm"));
+  } finally {
+    ext.ragEngine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP exposes downloadable template metadata and get_asset_download_url for binary CAD/Rhino templates", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cocollab-tpl-pull-"));
+  const stdTeam = {
+    id: "t-std-tpl",
+    name: "公共标准库",
+    isStandardLibrary: true,
+    assets: [
+      {
+        id: "tpl-dwt",
+        kind: "file",
+        folder: "出图样板",
+        slug: "qut-cad-template",
+        title: "QUT_Plan_A1.dwt",
+        version: 1,
+        fileMeta: {
+          fileName: "QUT_Plan_A1.dwt",
+          mimeType: "application/octet-stream",
+          sizeBytes: 184320,
+          sha256: "abc123def456",
+          objectKey: "cocollab/teams/t-std-tpl/abc123def456/QUT_Plan_A1.dwt",
+        },
+        content: "# CAD 平面图标准样板\n\n内置 A-WALL、S-COL、A-DOOR 标准图层与打印标注样式。",
+      },
+    ],
+  };
+
+  const fakeCollab = {
+    resolveActor: () => ({ uid: "2", displayName: "同学A" }),
+    listTeamsForActor: () => [{ id: stdTeam.id, name: stdTeam.name, isStandardLibrary: true }],
+    listStandardTeamsRaw: () => [stdTeam],
+    getTeamRawForActor: (_a, id) => (id === stdTeam.id ? { team: stdTeam } : { error: "not found" }),
+    presignAssetDownloadDirect: (_a, { teamId, assetId }) => {
+      if (teamId === stdTeam.id && (assetId === "tpl-dwt" || assetId === "qut-cad-template")) {
+        return {
+          ok: true,
+          mode: "s3",
+          teamId,
+          assetId: "tpl-dwt",
+          fileName: "QUT_Plan_A1.dwt",
+          sizeBytes: 184320,
+          sha256: "abc123def456",
+          downloadUrl: "https://s3.bitiful.net/bucket/QUT_Plan_A1.dwt?X-Amz-Signature=mock",
+          expiresInSec: 300,
+        };
+      }
+      return { ok: false, error: "未找到该条目" };
+    },
+  };
+
+  const ext = createTeamSyncExtension({
+    dataDir: dir,
+    collabService: fakeCollab,
+    readJsonBody: async (req) => req._body,
+  });
+
+  const invoke = async (body) => {
+    let status = 200;
+    let payload = "";
+    const req = { method: "POST", url: "/client-api/collab/mcp", headers: {}, _body: body };
+    const res = {
+      writableEnded: false,
+      writeHead(s) { status = s; },
+      end(d) { this.writableEnded = true; payload = String(d || ""); },
+    };
+    await ext.handleRequest(req, res, "/client-api/collab/mcp");
+    return { status, json: JSON.parse(payload) };
+  };
+
+  try {
+    const init = await invoke({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    assert.ok(init.json.result.instructions.includes("get_asset_download_url"));
+
+    const search = await invoke({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "search_knowledge_base", arguments: { query: "CAD 平面图 标准样板 A-WALL" } },
+    });
+    const parsedSearch = JSON.parse(search.json.result.content[0].text);
+    assert.equal(parsedSearch.hits[0].attachment.downloadable, true);
+    assert.equal(parsedSearch.hits[0].attachment.sha256, "abc123def456");
+
+    const dl = await invoke({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "get_asset_download_url", arguments: { teamId: stdTeam.id, assetId: "qut-cad-template" } },
+    });
+    const parsedDl = JSON.parse(dl.json.result.content[0].text);
+    assert.equal(parsedDl.ok, true);
+    assert.equal(parsedDl.fileName, "QUT_Plan_A1.dwt");
+    assert.ok(parsedDl.downloadUrl.includes("X-Amz-Signature=mock"));
+    assert.ok(parsedDl.usageHint.includes("sha256"));
   } finally {
     ext.ragEngine.close();
     fs.rmSync(dir, { recursive: true, force: true });
