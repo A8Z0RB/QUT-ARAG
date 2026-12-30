@@ -11,6 +11,8 @@ import { execFile } from "node:child_process";
 import { createRagEngine, extractTextFromPdfBuffer } from "./rag-engine.mjs";
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
+const DEFAULT_VLM_BASE_URL = "https://api.siliconflow.cn/v1";
+const DEFAULT_VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct";
 
 const MCP_BASE_INSTRUCTIONS = [
   "You are connected to the user's Cocollab Dual-Layer Cloud Knowledge Base & Standards MCP (Public Standard Library + Design Spaces).",
@@ -172,10 +174,71 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-export function createTeamSyncExtension({ dataDir, collabService, readJsonBody }) {
+export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, vlmConfig = null, fetchImpl = globalThis.fetch }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const patFile = path.join(dataDir, "teamsync-pats.json");
-  const ragEngine = createRagEngine({ dataDir });
+  const ragEngine = createRagEngine({ dataDir, fetchImpl });
+
+  function getVlmCfg() {
+    const baseUrl = String(
+      vlmConfig?.baseUrl ?? process.env.RAG_VLM_BASE_URL ?? process.env.RAG_EMBEDDING_BASE_URL ?? DEFAULT_VLM_BASE_URL
+    )
+      .trim()
+      .replace(/\/+$/, "");
+    const apiKey = String(
+      vlmConfig?.apiKey ?? process.env.RAG_VLM_API_KEY ?? process.env.RAG_EMBEDDING_API_KEY ?? ""
+    ).trim();
+    const model = String(vlmConfig?.model ?? process.env.RAG_VLM_MODEL ?? DEFAULT_VLM_MODEL).trim();
+    return { enabled: Boolean(apiKey && baseUrl && model), baseUrl, apiKey, model };
+  }
+
+  async function describeImageWithVlm({ buf, mimeType = "image/png", fileName = "" }) {
+    const cfg = getVlmCfg();
+    if (!cfg.enabled) {
+      throw new Error("服务端尚未配置多模态视觉模型密钥（RAG_VLM_API_KEY / RAG_EMBEDDING_API_KEY）");
+    }
+    const cleanMime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(mimeType) ? mimeType : "image/png";
+    const dataUrl = `data:${cleanMime};base64,${buf.toString("base64")}`;
+    const prompt = [
+      `请将这张建筑/工程/设计参考图（文件名：${fileName || "未命名图片"}）转化为简洁、高密度的 Markdown 检索摘要，供云端知识库 RAG 检索使用。`,
+      "请按以下结构输出（仅写图中真实可见的信息，严禁编造数字）：",
+      "1. **图面类型与主题**（如平面图/剖面图/构造节点详图/图层线宽表/人体工学尺寸图/排版范例）",
+      "2. **核心尺寸、数值与标注**（若有表格或尺寸数字请用 Markdown 列表或表格准确抄录）",
+      "3. **图层、线宽、构造或表达要点**",
+      "4. **适用场景与检索关键词**（5~10 个高频专业词）",
+    ].join("\n");
+
+    const resp = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature: 0.2,
+        max_tokens: 900,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: prompt },
+              { type: "image_url", image_url: { url: dataUrl } },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(25000),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(`视觉解析失败 (HTTP ${resp.status}): ${txt.slice(0, 160)}`);
+    }
+    const json = await resp.json();
+    const text = String(json?.choices?.[0]?.message?.content || "").trim();
+    if (!text) throw new Error("视觉模型未返回有效图注内容");
+    return { text, model: cfg.model };
+  }
 
   function loadPats() {
     try {
@@ -278,15 +341,34 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody }
 
   function enrichHitsWithLayer(hits, teams) {
     const map = new Map((teams || []).map((t) => [t.id, t]));
+    const assetMap = new Map();
+    for (const t of teams || []) {
+      for (const a of t?.assets || []) {
+        if (a?.id) assetMap.set(`${t.id}:${a.id}`, a);
+      }
+    }
     return (hits || []).map((h) => {
       const t = map.get(h.teamId);
       const isStd = Boolean(t?.isStandardLibrary);
+      const a = assetMap.get(`${h.teamId}:${h.assetId}`);
+      const fm = a?.fileMeta;
+      const isImage = Boolean(fm && (/^image\//i.test(fm.mimeType || "") || /\.(png|jpe?g|webp|gif)$/i.test(fm.fileName || "")));
       return {
         ...h,
         kind: h.kind === "workflow" ? "skill" : h.kind,
         isStandardLibrary: isStd,
         sourceLayer: isStd ? "standard_library" : "design_space",
         citation: formatHitCitation(h, isStd, t?.name),
+        ...(fm?.objectKey
+          ? {
+              attachment: {
+                fileName: fm.fileName || "",
+                mimeType: fm.mimeType || "",
+                sizeBytes: Number(fm.sizeBytes || 0),
+                isImage,
+              },
+            }
+          : {}),
       };
     });
   }
@@ -717,6 +799,22 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody }
       return true;
     }
 
+    const ragConflictsMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/rag\/conflicts$/);
+    if (ragConflictsMatch && method === "POST") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const { team, error } = collabService.getTeamRawForActor(actor, ragConflictsMatch[1]);
+      if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const assetId = String(body.assetId || "").trim();
+      if (!assetId) { sendJson(res, 400, { ok: false, error: { code: "MISSING_ASSET", message: "请指定要检测的条目 ID" } }); return true; }
+      const includeStandard = body.includeStandard !== false;
+      const scopeTeams = includeStandard ? getAccessibleTeams(actor, team.id, { includeStandard: true }) : [team];
+      const data = ragEngine.findAssetConflicts(scopeTeams, team.id, assetId, { maxPairs: Number(body.maxPairs) || 5 });
+      sendJson(res, 200, { ok: true, data });
+      return true;
+    }
+
     // 4. Streamable HTTP MCP Endpoint (/client-api/collab/mcp)
     if (pathname === "/client-api/collab/mcp") {
       const actor = resolveAnyActor(req);
@@ -775,6 +873,23 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody }
         sendJson(res, 200, { ok: true, data: { text: text.slice(0, 38000), chars: text.length } });
       } catch (err) {
         sendJson(res, 422, { ok: false, error: { code: "PARSE_FAILED", message: err.message } });
+      }
+      return true;
+    }
+
+    // 5. Lightweight VLM Image Captioning for Drawing/Diagram RAG Indexing (/client-api/collab/describe-image)
+    if (pathname === "/client-api/collab/describe-image" && method === "POST") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const fileName = decodeURIComponent(String(req.headers["x-file-name"] || ""));
+      const mimeType = String(req.headers["content-type"] || "image/png").split(";")[0].trim();
+      try {
+        const buf = await readRawBody(req, 5 * 1024 * 1024);
+        if (!buf.length) throw new Error("图片内容为空");
+        const described = await describeImageWithVlm({ buf, mimeType, fileName });
+        sendJson(res, 200, { ok: true, data: { text: described.text.slice(0, 12000), chars: described.text.length, model: described.model } });
+      } catch (err) {
+        sendJson(res, 422, { ok: false, error: { code: "VLM_FAILED", message: err.message } });
       }
       return true;
     }

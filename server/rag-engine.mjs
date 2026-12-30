@@ -1447,6 +1447,152 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
     };
   }
 
+  function extractSpecValues(text) {
+    const raw = String(text || "");
+    const found = new Set();
+    // Numeric values with architectural/engineering units (e.g., 0.35mm, 1.20m, 25%, 6.0m, 4500㎡)
+    const unitRe = /\b\d+(?:\.\d+)?\s*(?:mm|cm|m2|m²|㎡|m|%|kN|kn|px|pt|度|层|米|毫米)\b/gi;
+    let m;
+    while ((m = unitRe.exec(raw)) !== null) {
+      found.add(m[0].replace(/\s+/g, "").toLowerCase());
+      if (found.size >= 12) break;
+    }
+    // Standard CAD/BIM layer identifiers (e.g., A-WALL, S-COL, A-DOOR)
+    const layerRe = /\b[A-Z]{1,3}-[A-Z0-9_]{2,14}\b/g;
+    while ((m = layerRe.exec(raw)) !== null) {
+      found.add(m[0]);
+      if (found.size >= 16) break;
+    }
+    return [...found];
+  }
+
+  function findAssetConflicts(teams, targetTeamId, targetAssetId, { maxPairs = 5 } = {}) {
+    const teamMap = new Map();
+    const teamIds = [];
+    for (const t of teams || []) {
+      if (!t || !t.id) continue;
+      syncTeam(t);
+      teamMap.set(t.id, t);
+      teamIds.push(t.id);
+    }
+    if (!teamIds.length || !targetTeamId || !targetAssetId) {
+      return { targetAssetId, checkedChunks: 0, conflicts: [] };
+    }
+
+    const teamPh = teamIds.map(() => "?").join(",");
+    const allRows = db
+      .prepare(
+        `SELECT chunk_id, team_id, asset_id, chunk_index, section_path, title, kind, slug, folder, version, content,
+                term_freq_json, embedding_model, embedding_blob, asset_updated_at, updated_at
+         FROM rag_chunks
+         WHERE team_id IN (${teamPh}) AND kind NOT IN ('skill', 'workflow')`
+      )
+      .all(...teamIds);
+
+    const targetRows = [];
+    const peerRows = [];
+    for (const r of allRows) {
+      let tf = {};
+      try { tf = JSON.parse(r.term_freq_json || "{}"); } catch {}
+      const tokenSet = new Set(Object.keys(tf));
+      const enriched = {
+        ...r,
+        tokenSet,
+        specValues: extractSpecValues(r.content),
+      };
+      if (r.team_id === targetTeamId && r.asset_id === targetAssetId) {
+        targetRows.push(enriched);
+      } else {
+        peerRows.push(enriched);
+      }
+    }
+
+    if (!targetRows.length || !peerRows.length) {
+      return { targetAssetId, checkedChunks: targetRows.length, conflicts: [] };
+    }
+
+    // Prioritize chunks containing numeric specs, tables, or normative rules (up to 6 chunks)
+    const prioritizedTargets = targetRows
+      .slice()
+      .sort((a, b) => {
+        const scoreChunk = (row) =>
+          row.specValues.length * 3 +
+          (/\|/.test(row.content) ? 2 : 0) +
+          (/不得|不应|必须|建议|线宽|图层|柱距|净宽|间距|限值/.test(row.content) ? 2 : 0);
+        return scoreChunk(b) - scoreChunk(a);
+      })
+      .slice(0, 6);
+
+    const bestByPeerAsset = new Map();
+    for (const tc of prioritizedTargets) {
+      const tBuf = tc.embedding_blob ? (Buffer.isBuffer(tc.embedding_blob) ? tc.embedding_blob : Buffer.from(tc.embedding_blob)) : null;
+      for (const pc of peerRows) {
+        let overlapCount = 0;
+        for (const tok of tc.tokenSet) {
+          if (pc.tokenSet.has(tok)) overlapCount++;
+        }
+        const minSize = Math.max(1, Math.min(tc.tokenSet.size, pc.tokenSet.size));
+        const tokSim = overlapCount / minSize;
+
+        let cosSim = 0;
+        let hasVec = false;
+        if (tBuf && pc.embedding_blob && tc.embedding_model && tc.embedding_model === pc.embedding_model) {
+          const pBuf = Buffer.isBuffer(pc.embedding_blob) ? pc.embedding_blob : Buffer.from(pc.embedding_blob);
+          cosSim = cosineSimilarityFloat32(tBuf, pBuf);
+          hasVec = true;
+        }
+
+        const sim = hasVec ? 0.65 * cosSim + 0.35 * tokSim : tokSim;
+        const threshold = hasVec ? 0.52 : 0.24;
+        if (sim < threshold) continue;
+
+        const tValSet = new Set(tc.specValues);
+        const pValSet = new Set(pc.specValues);
+        const targetDiff = tc.specValues.filter((v) => !pValSet.has(v));
+        const peerDiff = pc.specValues.filter((v) => !tValSet.has(v));
+        const isValueDiff = targetDiff.length > 0 && peerDiff.length > 0;
+        const rankScore = sim + (isValueDiff ? 0.25 : 0);
+
+        const peerKey = `${pc.team_id}:${pc.asset_id}`;
+        const prev = bestByPeerAsset.get(peerKey);
+        if (!prev || rankScore > prev.rankScore) {
+          const peerTeam = teamMap.get(pc.team_id);
+          const peerUpdatedAt = Number(pc.asset_updated_at || pc.updated_at || 0);
+          bestByPeerAsset.set(peerKey, {
+            rankScore,
+            peerTeamId: pc.team_id,
+            peerTeamName: peerTeam?.name || pc.team_id,
+            peerSourceLayer: peerTeam?.isStandardLibrary ? "standard_library" : "design_space",
+            peerAssetId: pc.asset_id,
+            peerTitle: pc.title,
+            peerFolder: pc.folder || "",
+            peerVersion: Number(pc.version || 1),
+            peerUpdatedDate: peerUpdatedAt ? new Date(peerUpdatedAt).toISOString().slice(0, 10) : "",
+            similarity: Math.min(100, Math.round(sim * 100)),
+            divergenceType: isValueDiff ? "value_diff" : "topic_overlap",
+            targetSection: tc.section_path || "",
+            targetExcerpt: String(tc.content || "").slice(0, 220),
+            peerSection: pc.section_path || "",
+            peerExcerpt: String(pc.content || "").slice(0, 220),
+            targetValues: targetDiff.slice(0, 6),
+            peerValues: peerDiff.slice(0, 6),
+          });
+        }
+      }
+    }
+
+    const conflicts = [...bestByPeerAsset.values()]
+      .sort((a, b) => b.rankScore - a.rankScore)
+      .slice(0, Math.max(1, Math.min(10, Number(maxPairs) || 5)))
+      .map(({ rankScore: _drop, ...item }) => item);
+
+    return {
+      targetAssetId,
+      checkedChunks: prioritizedTargets.length,
+      conflicts,
+    };
+  }
+
   function close() {
     try { db.close(); } catch {}
   }
@@ -1455,6 +1601,7 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
     syncTeam,
     warmTeamVectors,
     searchTeams,
+    findAssetConflicts,
     getTeamSearchInsights,
     close,
     dbPath,

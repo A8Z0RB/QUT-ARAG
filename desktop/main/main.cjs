@@ -682,6 +682,19 @@ function registerIpc() {
       } catch (err) {
         parseWarning = err.message || "文档正文提取失败";
       }
+    } else if ((ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") && sizeBytes <= 4.5 * 1024 * 1024) {
+      try {
+        const vlmPath = isStandaloneServer() ? "/api/describe-image" : "/client-api/collab/describe-image";
+        const described = await apiRequest(vlmPath, {
+          method: "POST",
+          rawBody: buf,
+          headers: { "Content-Type": mimeType || "image/png", "X-File-Name": encodeURIComponent(fileName) },
+        });
+        text = described.text || "";
+        chars = described.chars || text.length;
+      } catch (err) {
+        parseWarning = err.message || "图片 AI 图注解析失败，已仅保留原图附件";
+      }
     }
 
     return {
@@ -757,7 +770,7 @@ function registerIpc() {
     const res = await dialog.showOpenDialog(mainWin, {
       title: "选择要上传到团队知识库的文件",
       filters: [
-        { name: "文档与附件", extensions: ["pdf", "docx", "md", "txt", "json", "yaml", "yml", "csv", "pptx", "xlsx", "png", "jpg", "jpeg", "zip"] },
+        { name: "文档与附件", extensions: ["pdf", "docx", "md", "txt", "json", "yaml", "yml", "csv", "pptx", "xlsx", "png", "jpg", "jpeg", "webp", "zip"] },
         { name: "所有文件", extensions: ["*"] },
       ],
       properties: multiple ? ["openFile", "multiSelections"] : ["openFile"],

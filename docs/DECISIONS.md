@@ -82,3 +82,11 @@
   - **结构切分（`v2-table-clause`）**：保留常规 Markdown 表格（含表题与表注）整块不拆断；超大表格（> 1800 字）按行分页并在每块重复表头与分隔线；自动识别建筑规范条款号写入 `sectionPath`。
   - **Cross-Encoder Rerank**：复用 SiliconFlow API 接入 `BAAI/bge-reranker-v2-m3`（默认开启，Top-20 精排至 Top-K，带内存 LRU 缓存与 8s 超时自动回退 RRF），区分高度近似的建筑术语。
   - **多资料冲突仲裁**：每个命中切片附带结构化 `citation`（空间层、目录、标题、版本、章节、`updatedDate`），命中多份文档时下发 `conflictArbitrationRule`，由 Agent 按「设计空间/`activeOverrides`/用户明确意图 > 学院或课程画法 > 通用国标」执行并在回复末尾用 1 句话点明出入，不要求管理员逐文件手动打权重标签。
+
+---
+
+### ADR-010：图纸轻量 VLM 图注索引 + 管理端跨文档冲突体检（Phase B）
+- **背景**：建筑图纸、构造节点、图层线宽表大量以图片形式存在，纯对象存储无法被 RAG 检索；同时管理员在维护公共标准库时需要快速排查新旧资料或跨空间条款之间的数值出入。
+- **决策**：
+  - **VLM 图转文索引**：新增 `POST /client-api/collab/describe-image`，复用 SiliconFlow 多模态视觉模型（默认 `Qwen/Qwen2.5-VL-7B-Instruct`）将上传的图片（`.png/.jpg/.jpeg/.webp`）自动转为结构化 Markdown 图注存入 `asset.content` 进入 Hybrid RAG；MCP 检索结果同步附带 `attachment.isImage = true` 元信息；VLM 异常时静默降级保留原图，不阻塞上传。
+  - **跨文档冲突体检**：新增 `POST /client-api/collab/teams/:id/rag/conflicts` 与详情页「冲突检测」按钮，基于已有向量与词频对目标条目的关键条款（含数值/单位/图层名）做跨文档比对，优先标出 `value_diff`（如 `0.35mm` vs `0.50mm`）并支持一键跳转对照。

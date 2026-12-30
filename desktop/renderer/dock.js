@@ -1101,6 +1101,7 @@
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           ${isSkill ? `<button type="button" id="btnDetailPull" class="btn ${!canWrite ? "primary" : ""} sm">${pulledLocally ? "重新拉取" : "拉取"}</button>` : ""}
+          ${!isSkill ? `<button type="button" id="btnCheckConflicts" class="btn ghost sm" title="对比库内其他资料，排查数值或画法潜在出入">冲突检测</button>` : ""}
           ${!isSkill && canWrite ? `<button type="button" id="btnToggleChecklist" class="btn ghost sm" title="标记后，AI 在交付成果前会自动对照此文档逐项自检">${asset.isChecklist ? "取消自检表" : "设为自检表"}</button>` : ""}
           ${!isSkill && canWrite ? `<button type="button" id="btnDetailMove" class="btn ghost sm">移动</button>` : ""}
           ${hasFile ? `<button type="button" id="btnDetailDlFile" class="btn ${!canWrite && !isSkill ? "primary" : ""} sm">下载原件</button>` : `<button type="button" id="btnDetailDlMd" class="btn ghost sm">下载文档</button>`}
@@ -1133,6 +1134,7 @@
               </div>`
             : ""
         }
+        <div id="detailConflictBox" style="display:none;margin-bottom:12px;"></div>
         <div class="code-box">${esc(asset.content || asset.linkMeta?.url || "（无正文摘要，可下载上方团队存储原件查看）")}</div>
       </div>
     `;
@@ -1152,6 +1154,78 @@
       }
     });
     $("btnDetailMove")?.addEventListener("click", () => openMoveAssetsModal(team, [asset.id], asset.folder || ""));
+    $("btnCheckConflicts")?.addEventListener("click", async () => {
+      const btn = $("btnCheckConflicts");
+      const box = $("detailConflictBox");
+      if (!btn || !box) return;
+      btn.disabled = true;
+      btn.textContent = "检测中…";
+      try {
+        const res = await api.apiCall(`/api/collab/teams/${team.id}/rag/conflicts`, "POST", {
+          assetId: asset.id,
+          includeStandard: true,
+        });
+        const items = res.conflicts || [];
+        box.style.display = "block";
+        if (!items.length) {
+          box.innerHTML = `<div style="padding:10px 12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);"><span class="micro">冲突检测完成（已核对 ${res.checkedChunks || 0} 个片段）· 未发现与库内其他资料的明显冲突</span></div>`;
+        } else {
+          box.innerHTML = `
+            <div style="padding:12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);">
+              <div class="row-flex" style="margin-bottom:8px;">
+                <span class="micro tabular" style="color:var(--cc-text);font-weight:500;">发现 ${items.length} 处潜在交叉或出入</span>
+                <button type="button" id="btnCloseConflicts" class="btn ghost sm" style="height:22px;padding:0 8px;font-size:11px;">收起</button>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                ${items
+                  .map(
+                    (c, idx) => `
+                  <div style="padding-top:${idx ? "8px" : "0"};border-top:${idx ? "1px solid var(--cc-hair)" : "none"};">
+                    <div class="row-flex" style="gap:8px;margin-bottom:4px;">
+                      <span class="row-title" style="font-size:12px;cursor:pointer;" data-open-peer-team="${esc(c.peerTeamId)}" data-open-peer-asset="${esc(c.peerAssetId)}">${esc(c.peerTitle)}</span>
+                      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                        <span class="micro tabular">${esc(c.peerSourceLayer === "standard_library" ? "公共标准库" : c.peerTeamName)}${c.peerFolder ? ` / ${esc(c.peerFolder)}` : ""} · v${c.peerVersion} · ${c.similarity}%</span>
+                        ${c.divergenceType === "value_diff" ? `<span class="badge warn">数值出入</span>` : ""}
+                      </div>
+                    </div>
+                    ${
+                      c.divergenceType === "value_diff" && (c.targetValues?.length || c.peerValues?.length)
+                        ? `<div class="micro mono" style="margin-bottom:4px;">本条目：${esc((c.targetValues || []).join(" / ") || "—")} · 对照条目：${esc((c.peerValues || []).join(" / ") || "—")}</div>`
+                        : ""
+                    }
+                    <div class="micro" style="color:var(--cc-muted);line-height:1.5;">${esc(c.peerExcerpt)}</div>
+                  </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>
+          `;
+          $("btnCloseConflicts")?.addEventListener("click", () => {
+            box.style.display = "none";
+          });
+          box.querySelectorAll("[data-open-peer-asset]").forEach((el) => {
+            el.addEventListener("click", async () => {
+              const peerTeamId = el.dataset.openPeerTeam;
+              const peerAssetId = el.dataset.openPeerAsset;
+              if (!peerAssetId) return;
+              if (peerTeamId && peerTeamId !== state.activeTeamId) {
+                state.activeTeamId = peerTeamId;
+                await api.setActiveTeam(peerTeamId);
+                await refreshActiveTeam();
+              }
+              state.activeAssetId = peerAssetId;
+              state.activeView = "asset_detail";
+              renderShell();
+            });
+          });
+        }
+      } catch (err) {
+        showToast(err);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "冲突检测";
+      }
+    });
     $("btnDetailPull")?.addEventListener("click", () => handlePullSkill(asset));
     $("btnDetailDlFile")?.addEventListener("click", () => handleDownloadByos(team, asset));
     $("btnInlineDl")?.addEventListener("click", () => handleDownloadByos(team, asset));

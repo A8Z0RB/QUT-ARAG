@@ -749,3 +749,152 @@ test("MCP attaches provenance citations and conflictArbitrationRule when hits sp
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Phase B: describe-image VLM captioning, image attachment metadata, and cross-document conflict detection", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cocollab-phaseb-test-"));
+  let vlmCalled = false;
+  const mockFetch = async (url, init) => {
+    if (String(url).endsWith("/chat/completions")) {
+      vlmCalled = true;
+      const body = JSON.parse(init.body);
+      assert.equal(body.model, "Qwen/Qwen2.5-VL-7B-Instruct");
+      const imgPart = body.messages[0].content.find((p) => p.type === "image_url");
+      assert.ok(imgPart.image_url.url.startsWith("data:image/png;base64,"));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: "## 构造节点详图\n- 墙体剖切线宽：0.35mm\n- 女儿墙泛水高度：250mm",
+              },
+            },
+          ],
+        }),
+      };
+    }
+    throw new Error(`unexpected fetch url: ${url}`);
+  };
+
+  const stdTeam = {
+    id: "t-std-b",
+    name: "公共标准库",
+    isStandardLibrary: true,
+    assets: [
+      {
+        id: "img-1",
+        kind: "file",
+        folder: "01_学院方案画法",
+        slug: "wall-detail-png",
+        title: "墙体构造与线宽节点.png",
+        version: 1,
+        updatedAt: Date.parse("2026-12-28T00:00:00Z"),
+        fileMeta: { fileName: "墙体构造与线宽节点.png", mimeType: "image/png", sizeBytes: 12345, objectKey: "cocollab/teams/t-std-b/abc/wall.png" },
+        content: "# 墙体构造与线宽节点\n\n方案平面图承重墙体剖切线宽采用 0.35mm，柱网图层 S-COL。",
+      },
+      {
+        id: "gb-1",
+        kind: "doc",
+        folder: "02_国标参考",
+        slug: "gb-wall-spec",
+        title: "国标墙体线宽标准",
+        version: 1,
+        updatedAt: Date.parse("2025-05-01T00:00:00Z"),
+        content: "# 国标墙体线宽\n\n施工图平面图承重墙体剖切线宽采用 0.50mm，柱网图层 S-COL。",
+      },
+    ],
+  };
+
+  const fakeCollab = {
+    resolveActor: () => ({ uid: "1", displayName: "管理员" }),
+    listTeamsForActor: () => [{ id: stdTeam.id, name: stdTeam.name, isStandardLibrary: true }],
+    listStandardTeamsRaw: () => [stdTeam],
+    getTeamRawForActor: (_a, id) => (id === stdTeam.id ? { team: stdTeam } : { error: "not found" }),
+  };
+
+  const ext = createTeamSyncExtension({
+    dataDir: dir,
+    collabService: fakeCollab,
+    readJsonBody: async (req) => req._body,
+    vlmConfig: { baseUrl: "https://mock.vlm/v1", apiKey: "test-vlm-key", model: "Qwen/Qwen2.5-VL-7B-Instruct" },
+    fetchImpl: mockFetch,
+  });
+
+  const invokeJson = async (pathname, method, body) => {
+    let status = 200;
+    let payload = "";
+    const req = { method, url: pathname, headers: {}, _body: body };
+    const res = {
+      writableEnded: false,
+      writeHead(s) { status = s; },
+      end(d) { this.writableEnded = true; payload = String(d || ""); },
+    };
+    await ext.handleRequest(req, res, pathname);
+    return { status, json: JSON.parse(payload) };
+  };
+
+  const invokeRaw = async (pathname, buf, headers = {}) => {
+    let status = 200;
+    let payload = "";
+    const listeners = {};
+    const req = {
+      method: "POST",
+      url: pathname,
+      headers,
+      on(ev, cb) { listeners[ev] = cb; },
+      destroy() {},
+    };
+    const res = {
+      writableEnded: false,
+      writeHead(s) { status = s; },
+      end(d) { this.writableEnded = true; payload = String(d || ""); },
+    };
+    const p = ext.handleRequest(req, res, pathname);
+    setImmediate(() => {
+      listeners.data?.(buf);
+      listeners.end?.();
+    });
+    await p;
+    return { status, json: JSON.parse(payload) };
+  };
+
+  try {
+    // 1. VLM image captioning endpoint
+    const vlmRes = await invokeRaw(
+      "/client-api/collab/describe-image",
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      { "content-type": "image/png", "x-file-name": encodeURIComponent("节点图.png") }
+    );
+    assert.equal(vlmRes.status, 200);
+    assert.equal(vlmCalled, true);
+    assert.ok(vlmRes.json.data.text.includes("0.35mm"));
+
+    // 2. Search returns attachment.isImage = true for indexed image assets
+    const searchRes = await invokeJson("/client-api/collab/mcp", "POST", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "search_knowledge_base", arguments: { query: "承重墙体 剖切线宽 0.35mm" } },
+    });
+    const parsedSearch = JSON.parse(searchRes.json.result.content[0].text);
+    const imgHit = parsedSearch.hits.find((h) => h.assetId === "img-1");
+    assert.ok(imgHit && imgHit.attachment && imgHit.attachment.isImage === true);
+
+    // 3. Cross-document conflict detection catches 0.35mm vs 0.50mm numeric divergence
+    const confRes = await invokeJson(`/client-api/collab/teams/${stdTeam.id}/rag/conflicts`, "POST", {
+      assetId: "img-1",
+      includeStandard: true,
+    });
+    assert.equal(confRes.status, 200);
+    assert.ok(confRes.json.data.conflicts.length >= 1);
+    const top = confRes.json.data.conflicts[0];
+    assert.equal(top.peerAssetId, "gb-1");
+    assert.equal(top.divergenceType, "value_diff");
+    assert.ok(top.targetValues.includes("0.35mm"));
+    assert.ok(top.peerValues.includes("0.50mm"));
+  } finally {
+    ext.ragEngine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
