@@ -73,3 +73,12 @@
 
 ### ADR-008：客户端锁定生产服务端地址与通用中性 UI
 - **决策**：桌面端锁定连接 `https://api.cocollab.top`（仅 `TEAMSYNC_HEADLESS_TEST=1` 测试模式允许指向本地 Mock 服务）；UI 表单保持零偏见占位符与高信噪比暗色石墨美学。
+
+---
+
+### ADR-009：建筑规范表格/条款结构切分 + SiliconFlow Rerank + 多资料冲突仲裁
+- **背景**：建筑规范核心参数多位于 Markdown 表格与编号条款（如 `5.5.17`）中，传统定长切块易截断表头或表注；此外学院方案画法常与国标施工图标准存在合法出入，无法靠硬性“现行/废止”一刀切。
+- **决策**：
+  - **结构切分（`v2-table-clause`）**：保留常规 Markdown 表格（含表题与表注）整块不拆断；超大表格（> 1800 字）按行分页并在每块重复表头与分隔线；自动识别建筑规范条款号写入 `sectionPath`。
+  - **Cross-Encoder Rerank**：复用 SiliconFlow API 接入 `BAAI/bge-reranker-v2-m3`（默认开启，Top-20 精排至 Top-K，带内存 LRU 缓存与 8s 超时自动回退 RRF），区分高度近似的建筑术语。
+  - **多资料冲突仲裁**：每个命中切片附带结构化 `citation`（空间层、目录、标题、版本、章节、`updatedDate`），命中多份文档时下发 `conflictArbitrationRule`，由 Agent 按「设计空间/`activeOverrides`/用户明确意图 > 学院或课程画法 > 通用国标」执行并在回复末尾用 1 句话点明出入，不要求管理员逐文件手动打权重标签。

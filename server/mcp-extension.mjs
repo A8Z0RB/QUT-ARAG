@@ -15,7 +15,8 @@ const SUPPORTED_PROTOCOL = "2025-03-26";
 const MCP_BASE_INSTRUCTIONS = [
   "You are connected to the user's Cocollab Dual-Layer Cloud Knowledge Base & Standards MCP (Public Standard Library + Design Spaces).",
   "SEAMLESS TRIGGER RULE: Do NOT wait for the user to mention 'team', 'standard', or 'knowledge base'. Whenever the user's request involves professional standards, drawing/modeling conventions, structural/spatial layout, task briefs, workflows, templates, or touches ANY topic listed below, silently call `search_knowledge_base` FIRST before answering or acting (pass `teamId` when the user has multiple Design Spaces).",
-  "DEFAULT BASELINE & CREATIVE OVERRIDE RULE: Treat all retrieved standards as the **default baseline** — follow them automatically whenever the user has not specified otherwise (and cite entry title & version). If the user's explicit request or `activeOverrides` from their current Design Space intentionally diverges for differentiated design, RESPECT the user's intent: do NOT force it back to default; briefly note any trade-off in 1–2 lines and keep applying all other non-conflicting standards.",
+  "DEFAULT BASELINE & CREATIVE OVERRIDE RULE: Treat all retrieved standards as the **default baseline** — follow them automatically whenever the user has not specified otherwise (and cite `citation`). If the user's explicit request or `activeOverrides` from their current Design Space intentionally diverges for differentiated design, RESPECT the user's intent: do NOT force it back to default; briefly note any trade-off in 1–2 lines and keep applying all other non-conflicting standards.",
+  "CONFLICT ARBITRATION RULE: Retrieved hits may come from multiple documents with divergent values or drawing conventions (e.g., school/studio drawing style vs. national construction code, or older vs. newer guidelines). NEVER silently blend or hide conflicts. Resolve by precedence: (1) Current Design Space / `activeOverrides` / explicit user intent > (2) School/studio/course-specific convention > (3) General national/industry code; for same-tier conflicts, prefer the entry matching the current task stage or the newer `updatedDate`. Follow the winning entry and add a concise 1-line note citing both sources when a divergence exists.",
   "ANTI-DRIFT DECISION PERSISTENCE: Only when the user EXPLICITLY confirms a differentiated design decision (or starts executing/drawing based on it — never for casual 'what-if' questions), upsert a single concise `设计决策备忘.md` (`kind: 'doc'`) in their writable Design Space via `save_team_asset`, replacing outdated entries by topic (e.g. `- [主题] 决策（原因）`, <= 15 items). Never write duplicate local decision files; `search_knowledge_base` and `get_compliance_checklist` deterministically return `activeOverrides` to survive context compaction and new sessions.",
   "PRE-DELIVERY SELF-CHECK: Before delivering drawing scripts, spatial/structural layouts, layer configurations, or formal design outputs, silently call `get_compliance_checklist` to fix unintended mistakes while preserving confirmed `activeOverrides`.",
   "Skip only trivial chitchat or generic questions clearly unrelated to the topics below.",
@@ -267,6 +268,14 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody }
     return out;
   }
 
+  function formatHitCitation(hit, isStd, teamName) {
+    const layerTag = isStd ? "公共标准库" : `设计空间·${teamName || hit.teamName || ""}`;
+    const pathPart = hit.folder ? `${hit.folder}/${hit.title}` : hit.title;
+    const secPart = hit.sectionPath && hit.sectionPath !== hit.title ? ` §${hit.sectionPath}` : "";
+    const datePart = hit.updatedDate ? ` (${hit.updatedDate})` : "";
+    return `[${layerTag}] ${pathPart} v${hit.version || 1}${secPart}${datePart}`;
+  }
+
   function enrichHitsWithLayer(hits, teams) {
     const map = new Map((teams || []).map((t) => [t.id, t]));
     return (hits || []).map((h) => {
@@ -277,6 +286,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody }
         kind: h.kind === "workflow" ? "skill" : h.kind,
         isStandardLibrary: isStd,
         sourceLayer: isStd ? "standard_library" : "design_space",
+        citation: formatHitCitation(h, isStd, t?.name),
       };
     });
   }
@@ -301,6 +311,11 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody }
         source: "mcp",
       });
       res.hits = enrichHitsWithLayer(res.hits, teams);
+      const distinctAssets = new Set(res.hits.map((h) => `${h.teamId}:${h.assetId}`));
+      if (distinctAssets.size >= 2) {
+        res.conflictArbitrationRule =
+          "命中多份资料时若存在数值或画法出入，严禁默默折中或隐瞒：按「设计空间/activeOverrides/用户明确要求 > 学院或课程本位画法 > 通用国标/行业规范」选定执行方案；同级冲突优先匹配当前阶段或 updatedDate 更新的一份，并在回复末尾用 1 句话点明出入来源。";
+      }
       const activeOverrides = collectActiveOverrides(teams);
       if (activeOverrides.length) {
         res.activeOverrides = activeOverrides;

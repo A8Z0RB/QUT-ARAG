@@ -100,6 +100,7 @@ test("Hybrid RAG retrieves paraphrased zero-overlap queries via vector similarit
   const engine = createRagEngine({
     dataDir: dir,
     embeddingConfig: { baseUrl: "https://mock.embed/v1", apiKey: "test-key", model: "BAAI/bge-m3" },
+    rerankConfig: { enabled: false },
     fetchImpl: mockFetch,
   });
 
@@ -558,6 +559,191 @@ test("MCP deterministically returns scoped activeOverrides from 设计决策备�
     assert.equal(parsedB.activeOverrides.length, 1);
     assert.equal(parsedB.activeOverrides[0].teamId, studioB.id);
     assert.ok(parsedB.activeOverrides[0].content.includes("错层复式"));
+  } finally {
+    ext.ragEngine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("chunkDocument keeps Markdown tables intact, repeats headers on huge tables, and annotates building-code clauses", () => {
+  const normalTableMd = [
+    "# 防火疏散规范",
+    "",
+    "## 第5章 安全疏散",
+    "",
+    "5.5.17 公共建筑的安全疏散距离应符合表 5.5.17 的规定。",
+    "",
+    "表 5.5.17 直通疏散走道的房间疏散门至最近安全出口的直线距离（m）",
+    "| 建筑类型 | 一、二级耐火等级（两个出口间） | 袋形走道两侧或尽端 |",
+    "| --- | --- | --- |",
+    "| 托儿所、幼儿园 | 25 | 20 |",
+    "| 歌舞娱乐放映游艺场所 | 25 | 9 |",
+    "| 教学建筑（多层） | 35 | 22 |",
+    "注：设置自动喷水灭火系统时，其安全疏散距离可增加 25%。",
+    "",
+    "5.5.18 除本规范另有规定外，公共建筑内疏散门和安全出口的净宽度不应小于 0.90m。",
+  ].join("\n");
+
+  const chunks = chunkDocument({ title: "防火疏散规范", content: normalTableMd });
+  const tableChunk = chunks.find((c) => c.content.includes("| 托儿所、幼儿园 |"));
+  assert.ok(tableChunk, "expected a table chunk");
+  assert.ok(tableChunk.content.includes("表 5.5.17"), "table caption should stay with table");
+  assert.ok(tableChunk.content.includes("自动喷水灭火系统"), "table footnote should stay with table");
+  assert.ok(tableChunk.content.includes("| 教学建筑（多层） |"), "all table rows should remain intact");
+  assert.ok(chunks.some((c) => c.sectionPath.includes("5.5.17")), "clause 5.5.17 should be in sectionPath");
+
+  // Giant table (> 1800 chars) should split cleanly by rows with repeated header + separator
+  const rows = [];
+  for (let i = 1; i <= 45; i++) {
+    rows.push(`| 房间类型${i} | 最小净宽 ${i * 100}mm | 荷载标准 ${i}.5 kN/m2 | 备注说明字段用于撑大单行长度以触发跨块分页 |`);
+  }
+  const giantMd = `# 尺寸速查\n\n| 房间类型 | 最小净宽 | 荷载标准 | 备注 |\n| --- | --- | --- | --- |\n${rows.join("\n")}`;
+  const giantChunks = chunkDocument({ title: "尺寸速查", content: giantMd });
+  assert.ok(giantChunks.length >= 2, `expected giant table to split into >= 2 chunks, got ${giantChunks.length}`);
+  for (const gc of giantChunks) {
+    assert.ok(gc.content.includes("| 房间类型 | 最小净宽 | 荷载标准 | 备注 |"), "every continuation chunk must repeat table header");
+    assert.ok(gc.content.includes("| --- | --- | --- | --- |"), "every continuation chunk must repeat table separator");
+  }
+});
+
+test("Rerank refines hybrid retrieval order, caches repeated calls, and gracefully falls back on upstream failure", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cocollab-rerank-test-"));
+  let rerankCalls = 0;
+  let failRerank = false;
+  const mockFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (String(url).endsWith("/embeddings")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: body.input.map((_txt, index) => ({ index, embedding: [0.9, 0.1, 0.1, 0.1] })),
+        }),
+      };
+    }
+    if (String(url).endsWith("/rerank")) {
+      rerankCalls++;
+      if (failRerank) return { ok: false, status: 503, text: async () => "Rerank Down" };
+      // Promote the document mentioning "楼梯梯段净宽" to #1
+      const results = body.documents.map((doc, index) => ({
+        index,
+        relevance_score: doc.includes("楼梯梯段净宽") ? 0.96 : 0.42,
+      }));
+      return { ok: true, status: 200, json: async () => ({ results }) };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const engine = createRagEngine({
+    dataDir: dir,
+    embeddingConfig: { baseUrl: "https://mock.sf/v1", apiKey: "test-key", model: "BAAI/bge-m3" },
+    rerankConfig: { enabled: true, baseUrl: "https://mock.sf/v1", apiKey: "test-key", model: "BAAI/bge-reranker-v2-m3" },
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    const team = {
+      id: "t-rr",
+      name: "规范库",
+      assets: [
+        { id: "c1", kind: "doc", slug: "corridor", title: "疏散走道净宽", version: 1, content: "疏散走道净宽不应小于 1.40m，教学楼双面布房疏散走道净宽 2.40m。" },
+        { id: "c2", kind: "doc", slug: "stair", title: "楼梯梯段净宽", version: 1, content: "住宅楼梯梯段净宽不应小于 1.10m，公共建筑楼梯梯段净宽不应小于 1.20m。" },
+      ],
+    };
+
+    const res1 = await engine.searchTeams([team], { query: "楼梯净宽 疏散", topK: 2 });
+    assert.equal(res1.mode, "hybrid+rerank");
+    assert.equal(res1.reranked, true);
+    assert.equal(res1.hits[0].assetId, "c2");
+    assert.equal(res1.hits[0].rerankScore, 96);
+    assert.equal(rerankCalls, 1);
+
+    // Repeating identical query hits rerank LRU cache (0 extra API calls)
+    const res2 = await engine.searchTeams([team], { query: "楼梯净宽 疏散", topK: 2 });
+    assert.equal(rerankCalls, 1);
+    assert.equal(res2.hits[0].assetId, "c2");
+
+    // Upstream failure falls back cleanly to hybrid without throwing
+    failRerank = true;
+    const res3 = await engine.searchTeams([team], { query: "走道净宽 1.40m", topK: 2 });
+    assert.equal(res3.mode, "hybrid");
+    assert.equal(res3.reranked, false);
+    assert.ok(res3.hits.length >= 1);
+  } finally {
+    engine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP attaches provenance citations and conflictArbitrationRule when hits span multiple conflicting documents", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cocollab-conflict-test-"));
+  const stdTeam = {
+    id: "t-std-c",
+    name: "公共标准库",
+    isStandardLibrary: true,
+    assets: [
+      {
+        id: "school-draw",
+        kind: "doc",
+        folder: "01_学院方案画法",
+        slug: "school-lineweight",
+        title: "学院方案制图线宽",
+        version: 2,
+        updatedAt: Date.parse("2026-12-20T00:00:00Z"),
+        content: "# 线宽\n\n方案阶段平面图承重墙线宽建议 0.35mm。",
+      },
+      {
+        id: "gb-draw",
+        kind: "doc",
+        folder: "02_国标参考",
+        slug: "gb-lineweight",
+        title: "国标建筑制图标准",
+        version: 1,
+        updatedAt: Date.parse("2024-06-01T00:00:00Z"),
+        content: "# 线宽\n\n施工图阶段承重墙剖切线宽采用 0.50mm。",
+      },
+    ],
+  };
+  const fakeCollab = {
+    resolveActor: () => ({ uid: "2", displayName: "同学A" }),
+    listTeamsForActor: () => [{ id: stdTeam.id, name: stdTeam.name, isStandardLibrary: true }],
+    listStandardTeamsRaw: () => [stdTeam],
+    getTeamRawForActor: (_a, id) => (id === stdTeam.id ? { team: stdTeam } : { error: "not found" }),
+  };
+  const ext = createTeamSyncExtension({
+    dataDir: dir,
+    collabService: fakeCollab,
+    readJsonBody: async (req) => req._body,
+  });
+
+  const invoke = async (pathname, method, body) => {
+    let status = 200;
+    let payload = "";
+    const req = { method, url: pathname, headers: {}, _body: body };
+    const res = {
+      writableEnded: false,
+      writeHead(s) { status = s; },
+      end(d) { this.writableEnded = true; payload = String(d || ""); },
+    };
+    await ext.handleRequest(req, res, pathname);
+    return { status, json: JSON.parse(payload) };
+  };
+
+  try {
+    const init = await invoke("/client-api/collab/mcp", "POST", { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    assert.ok(init.json.result.instructions.includes("CONFLICT ARBITRATION RULE"));
+
+    const search = await invoke("/client-api/collab/mcp", "POST", {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "search_knowledge_base", arguments: { query: "承重墙 线宽" } },
+    });
+    const parsed = JSON.parse(search.json.result.content[0].text);
+    assert.equal(parsed.hits.length, 2);
+    assert.ok(parsed.conflictArbitrationRule && parsed.conflictArbitrationRule.includes("出入"));
+    assert.ok(parsed.hits.some((h) => h.citation.includes("[公共标准库] 01_学院方案画法/学院方案制图线宽 v2") && h.updatedDate === "2026-12-20"));
+    assert.ok(parsed.hits.some((h) => h.citation.includes("[公共标准库] 02_国标参考/国标建筑制图标准 v1") && h.updatedDate === "2024-06-01"));
   } finally {
     ext.ragEngine.close();
     fs.rmSync(dir, { recursive: true, force: true });

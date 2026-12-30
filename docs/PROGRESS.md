@@ -10,7 +10,7 @@
 - **VPS 容器与数据路径**（`gateway-client-bff`，Node 22 Alpine，`mem_limit: 128m`）：
   - 代码挂载：`/opt/ai-gateway/client-bff/`（`collab-service.mjs`、`rag-engine.mjs`、`teamsync-ext.mjs`）
   - 持久化数据：`/opt/ai-gateway/client-bff-data/`（`collab-store.json`、`rag-index.sqlite`、`teamsync-pats.json`）
-  - 向量模型：SiliconFlow `BAAI/bge-m3`（1024 维，密钥配置在服务端 `.env`，绝不入库）
+  - 向量与精排模型：SiliconFlow `BAAI/bge-m3`（1024 维）+ `BAAI/bge-reranker-v2-m3`（精排，超时/异常自动回退 RRF，密钥配置在服务端 `.env`，绝不入库）
 - **线上公共标准库状态**：
   - 原 `513` 空间已升格为全校 **`公共标准库`**（`isStandardLibrary: true`），当前含 **10 条**活跃资料，已绑定 **缤纷云 S4（bitiful）** 作为全校总存储。
   - 平台管理员 UID：`1, 2`（可通过环境变量 `STANDARD_LIBRARY_ADMIN_UIDS` 扩展）。
@@ -25,12 +25,13 @@
 - [x] **双层树形空间与总存储继承**：学校公共标准库（全员自动挂载 + 学生只读 + 持有全校总存储）→ 隶属设计空间（`+ 新建`、自动继承总存储与双层 RAG 联查、结课归档）。
 - [x] **默认基线 + 创意优先 + 防压缩漂移**：取消人工硬/软分类，新增 `get_compliance_checklist` 自检工具与确定性 `activeOverrides`（`设计决策备忘.md`）置顶机制，防止上下文压缩丢失同学差异化设计。
 - [x] **独立项目治理（QUT-ARAG）**：完成 `f:\api\qut-arag\` 独立工程结构、AI 记忆库文档、独立测试与 `QUT-ARAG.exe` 打包体系。
+- [x] **Phase A 检索精度与冲突仲裁升级**：Markdown 表格整块保留/超大表重复表头分页、建筑规范条款号章节路径标注、SiliconFlow `BAAI/bge-reranker-v2-m3` 精排与缓存回退、以及基于 `citation` + `conflictArbitrationRule` 的多资料冲突仲裁机制。
 
 ---
 
 ## 三、质量门禁清单
 
-- 服务端 RAG / 目录 / 双层联查 / `activeOverrides` 单测：`server/rag-engine.test.mjs`（11/11 通过）
+- 服务端 RAG / 目录 / 双层联查 / `activeOverrides` / 表格切分 / Rerank / 冲突仲裁单测：`server/rag-engine.test.mjs`（14/14 通过）
 - 客户端契约与 MCP 安装器单测：`desktop/tests/desktop.test.cjs`（3/3 通过）
 - Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（11 视口全部通过，主 CTA ≤ 1、零水平溢出）
 - Windows 完整性级别修复：`scripts/build-win.ps1` 打包后自动执行 `icacls .\release\win-unpacked /setintegritylevel "(OI)(CI)M" /T /Q`，避免继承 `f:\api` 的 `Low Mandatory Level` 导致 SmartScreen 拦截或 Chromium 沙箱报错。

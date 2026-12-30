@@ -16,8 +16,11 @@ import { DatabaseSync } from "node:sqlite";
 const CHUNK_TARGET_CHARS = 560;
 const CHUNK_MAX_CHARS = 860;
 const CHUNK_OVERLAP_CHARS = 100;
+const TABLE_MAX_CHARS = 1800;
+const CHUNK_SCHEMA_VERSION = "v2-table-clause";
 const DEFAULT_EMBEDDING_BASE_URL = "https://api.siliconflow.cn/v1";
 const DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3";
+const DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-v2-m3";
 const MIN_SEMANTIC_COSINE = 0.34;
 const MAX_EMBED_BATCH = 16;
 const MAX_CHUNKS_EMBED_PER_SEARCH = 48;
@@ -86,7 +89,147 @@ function buildTermFreq(tokens) {
   return tf;
 }
 
-// ---- Structure-Aware Markdown & Plain-Text Chunker ----
+// ---- Structure-Aware Markdown, Table & Building-Code Clause Chunker ----
+function isTableSeparatorLine(line) {
+  const s = String(line || "").trim();
+  if (!s.includes("|")) return false;
+  const stripped = s.replace(/^\|/, "").replace(/\|$/, "");
+  const cells = stripped.split("|").map((c) => c.trim());
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function isTableRowLine(line) {
+  const s = String(line || "").trim();
+  if (!s || !s.includes("|")) return false;
+  // Must have at least 2 pipe-separated cells (avoid stray single pipe in prose)
+  const pipes = (s.match(/\|/g) || []).length;
+  return pipes >= 2 || (/^\|.+\|$/.test(s) && pipes >= 2);
+}
+
+function extractClausePrefix(line) {
+  const s = String(line || "").trim();
+  // Matches building-code clauses: "5.5.17 ...", "第5.5.17条 ...", "3.1.2.1 ...", "条文说明 5.5.17"
+  const m =
+    s.match(/^(?:第\s*)?(\d+(?:\.\d+){1,3})\s*(?:条\b|[\s、.．:：])/) ||
+    s.match(/^(条文说明\s*\d+(?:\.\d+){1,3})\b/);
+  return m ? m[1].trim() : "";
+}
+
+function splitMarkdownBlocks(sectionText) {
+  const lines = String(sectionText || "").split("\n");
+  const blocks = [];
+  let proseLines = [];
+  let inFence = false;
+
+  const flushProse = () => {
+    const txt = proseLines.join("\n").trim();
+    if (txt) blocks.push({ type: "prose", text: txt });
+    proseLines = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      proseLines.push(line);
+      continue;
+    }
+
+    // Detect Markdown table: current line has pipes and next line is separator |---|
+    if (!inFence && i + 1 < lines.length && isTableRowLine(line) && isTableSeparatorLine(lines[i + 1])) {
+      // Optional 1-line table caption immediately preceding (e.g., "表 5.5.17 ...")
+      let caption = "";
+      if (proseLines.length > 0) {
+        const lastNonEmptyIdx = proseLines.length - 1;
+        const candidate = proseLines[lastNonEmptyIdx].trim();
+        if (/^(?:\*{0,2})表\s*[0-9A-Za-z.\-]+/.test(candidate) && candidate.length <= 120) {
+          caption = proseLines.pop().trim();
+        }
+      }
+      flushProse();
+
+      const headerLine = line;
+      const sepLine = lines[i + 1];
+      const bodyRows = [];
+      let j = i + 2;
+      while (j < lines.length && isTableRowLine(lines[j])) {
+        bodyRows.push(lines[j]);
+        j++;
+      }
+      // Optional 1-2 lines of table footnotes immediately following ("注：" / "说明：")
+      const footnotes = [];
+      let k = j;
+      while (k < lines.length && footnotes.length < 3) {
+        const cand = lines[k].trim();
+        if (/^(?:\*{0,2})(?:注\s*\d*|表注|说明)\s*[:：]/.test(cand)) {
+          footnotes.push(lines[k]);
+          k++;
+        } else {
+          break;
+        }
+      }
+      blocks.push({
+        type: "table",
+        caption,
+        headerLine,
+        sepLine,
+        bodyRows,
+        footnotes,
+      });
+      i = k - 1;
+      continue;
+    }
+
+    // Split prose into separate blocks at blank lines or explicit building-code clause boundaries
+    if (!inFence && line.trim() === "") {
+      flushProse();
+      continue;
+    }
+    if (!inFence && proseLines.length > 0 && extractClausePrefix(line)) {
+      flushProse();
+    }
+    proseLines.push(line);
+  }
+  flushProse();
+  return blocks;
+}
+
+function renderTableBlockChunks(block, sectionPath) {
+  const prefix = block.caption ? `${block.caption}\n` : "";
+  const header = `${block.headerLine}\n${block.sepLine}`;
+  const footer = block.footnotes.length ? `\n${block.footnotes.join("\n")}` : "";
+  const full = `${prefix}${header}${block.bodyRows.length ? "\n" + block.bodyRows.join("\n") : ""}${footer}`.trim();
+  if (full.length <= TABLE_MAX_CHARS || block.bodyRows.length <= 1) {
+    return [{ sectionPath, content: full }];
+  }
+
+  // Split large tables by rows while repeating header + separator on every continuation chunk
+  const out = [];
+  let curRows = [];
+  let curLen = prefix.length + header.length;
+  for (const row of block.bodyRows) {
+    const addLen = row.length + 1;
+    if (curRows.length > 0 && curLen + addLen + footer.length > TABLE_MAX_CHARS) {
+      out.push({
+        sectionPath,
+        content: `${prefix}${header}\n${curRows.join("\n")}`.trim(),
+      });
+      curRows = [row];
+      curLen = prefix.length + header.length + addLen;
+    } else {
+      curRows.push(row);
+      curLen += addLen;
+    }
+  }
+  if (curRows.length) {
+    out.push({
+      sectionPath,
+      content: `${prefix}${header}\n${curRows.join("\n")}${footer}`.trim(),
+    });
+  }
+  return out;
+}
+
 export function chunkDocument({ title = "", description = "", content = "", linkUrl = "" }) {
   const body = String(content || "").replace(/\r\n/g, "\n").trim();
   const fullText = body || String(linkUrl || description || title || "").trim();
@@ -137,21 +280,54 @@ export function chunkDocument({ title = "", description = "", content = "", link
 
   const chunks = [];
   for (const sec of sections) {
-    if (sec.text.length <= CHUNK_MAX_CHARS) {
-      chunks.push({ sectionPath: sec.sectionPath, content: sec.text });
+    const blocks = splitMarkdownBlocks(sec.text);
+    const hasTable = blocks.some((b) => b.type === "table");
+
+    if (!hasTable && sec.text.length <= CHUNK_MAX_CHARS) {
+      const firstClause = extractClausePrefix(sec.text.split("\n").find((l) => l.trim() && !l.trim().startsWith("#")) || "");
+      const secPath =
+        firstClause && !sec.sectionPath.includes(firstClause)
+          ? `${sec.sectionPath} > ${firstClause}`
+          : sec.sectionPath;
+      chunks.push({ sectionPath: secPath, content: sec.text });
       continue;
     }
-    const paras = sec.text.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+
     let buf = "";
-    const pushChunk = (txt) => {
+    let bufClause = "";
+    const pushProseChunk = (txt, clauseHint = "") => {
       const clean = txt.trim();
-      if (clean) chunks.push({ sectionPath: sec.sectionPath, content: clean });
+      if (!clean) return;
+      const clause = clauseHint || extractClausePrefix(clean.split("\n").find((l) => l.trim() && !l.trim().startsWith("#")) || "");
+      const secPath =
+        clause && !sec.sectionPath.includes(clause)
+          ? `${sec.sectionPath} > ${clause}`
+          : sec.sectionPath;
+      chunks.push({ sectionPath: secPath, content: clean });
     };
-    for (const para of paras) {
+
+    for (const blk of blocks) {
+      if (blk.type === "table") {
+        if (buf) {
+          const isHeadingOnly = buf
+            .split("\n")
+            .every((l) => !l.trim() || /^#{1,4}\s+/.test(l.trim()));
+          if (!isHeadingOnly) pushProseChunk(buf, bufClause);
+          buf = "";
+          bufClause = "";
+        }
+        const tableChunks = renderTableBlockChunks(blk, sec.sectionPath);
+        for (const tc of tableChunks) chunks.push(tc);
+        continue;
+      }
+
+      const para = blk.text;
+      const paraClause = extractClausePrefix(para);
       if (para.length > CHUNK_MAX_CHARS) {
         if (buf) {
-          pushChunk(buf);
+          pushProseChunk(buf, bufClause);
           buf = "";
+          bufClause = "";
         }
         let start = 0;
         while (start < para.length) {
@@ -167,7 +343,7 @@ export function chunkDocument({ title = "", description = "", content = "", link
             );
             if (brk >= CHUNK_TARGET_CHARS * 0.55) end = start + brk + 1;
           }
-          pushChunk(para.slice(start, end));
+          pushProseChunk(para.slice(start, end), paraClause);
           if (end >= para.length) break;
           start = Math.max(start + 1, end - CHUNK_OVERLAP_CHARS);
         }
@@ -176,17 +352,24 @@ export function chunkDocument({ title = "", description = "", content = "", link
 
       if (!buf) {
         buf = para;
+        bufClause = paraClause;
+      } else if (paraClause && buf.length >= CHUNK_TARGET_CHARS * 0.45) {
+        // Keep distinct building-code clauses cleanly separated when buffer already has substance
+        pushProseChunk(buf, bufClause);
+        buf = para;
+        bufClause = paraClause;
       } else if (buf.length + 2 + para.length <= CHUNK_TARGET_CHARS) {
         buf += "\n\n" + para;
       } else if (buf.length + 2 + para.length <= CHUNK_MAX_CHARS && buf.length < CHUNK_TARGET_CHARS * 0.6) {
         buf += "\n\n" + para;
       } else {
-        pushChunk(buf);
-        const tail = buf.length > CHUNK_OVERLAP_CHARS ? buf.slice(-CHUNK_OVERLAP_CHARS).trim() : "";
+        pushProseChunk(buf, bufClause);
+        const tail = buf.length > CHUNK_OVERLAP_CHARS && !paraClause ? buf.slice(-CHUNK_OVERLAP_CHARS).trim() : "";
         buf = tail ? `${tail}\n\n${para}` : para;
+        bufClause = paraClause;
       }
     }
-    if (buf) pushChunk(buf);
+    if (buf) pushProseChunk(buf, bufClause);
   }
 
   return chunks;
@@ -457,7 +640,7 @@ export function extractTextFromPdfBuffer(buf) {
 }
 
 // ---- SQLite Cloud Hybrid RAG Engine ----
-export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = globalThis.fetch } = {}) {
+export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig = null, fetchImpl = globalThis.fetch } = {}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const dbPath = path.join(dataDir, "rag-index.sqlite");
   const db = new DatabaseSync(dbPath);
@@ -524,9 +707,10 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
     CREATE INDEX IF NOT EXISTS idx_rag_logs_team_time ON rag_search_logs (team_id, created_at DESC);
   `);
 
-  // Non-breaking schema migration: add folder metadata column if missing on existing SQLite DBs
+  // Non-breaking schema migration: add folder & asset_updated_at metadata columns if missing on existing SQLite DBs
   try { db.exec(`ALTER TABLE rag_docs ADD COLUMN folder TEXT NOT NULL DEFAULT ''`); } catch {}
   try { db.exec(`ALTER TABLE rag_chunks ADD COLUMN folder TEXT NOT NULL DEFAULT ''`); } catch {}
+  try { db.exec(`ALTER TABLE rag_chunks ADD COLUMN asset_updated_at INTEGER NOT NULL DEFAULT 0`); } catch {}
   try { db.exec(`CREATE INDEX IF NOT EXISTS idx_rag_chunks_team_folder ON rag_chunks (team_id, folder)`); } catch {}
 
   function getEmbeddingCfg() {
@@ -540,6 +724,31 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
     return { enabled: Boolean(apiKey && baseUrl && model), baseUrl, apiKey, model };
   }
 
+  function getRerankCfg() {
+    const flagRaw = rerankConfig?.enabled ?? process.env.RAG_RERANK_ENABLED;
+    const disabledByFlag = flagRaw === false || /^(0|false|off|no)$/i.test(String(flagRaw ?? "").trim());
+    const baseUrl = String(
+      rerankConfig?.baseUrl ??
+        process.env.RAG_RERANK_BASE_URL ??
+        embeddingConfig?.baseUrl ??
+        process.env.RAG_EMBEDDING_BASE_URL ??
+        DEFAULT_EMBEDDING_BASE_URL
+    )
+      .trim()
+      .replace(/\/+$/, "");
+    const apiKey = String(
+      rerankConfig?.apiKey ??
+        process.env.RAG_RERANK_API_KEY ??
+        embeddingConfig?.apiKey ??
+        process.env.RAG_EMBEDDING_API_KEY ??
+        ""
+    ).trim();
+    const model = String(
+      rerankConfig?.model ?? process.env.RAG_RERANK_MODEL ?? DEFAULT_RERANK_MODEL
+    ).trim();
+    return { enabled: !disabledByFlag && Boolean(apiKey && baseUrl && model), baseUrl, apiKey, model };
+  }
+
   const queryVecLru = new Map();
   function rememberQueryVec(cacheKey, buf) {
     if (queryVecLru.size >= 200) {
@@ -547,6 +756,15 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
       queryVecLru.delete(oldest);
     }
     queryVecLru.set(cacheKey, buf);
+  }
+
+  const rerankLru = new Map();
+  function rememberRerank(cacheKey, items) {
+    if (rerankLru.size >= 100) {
+      const oldest = rerankLru.keys().next().value;
+      rerankLru.delete(oldest);
+    }
+    rerankLru.set(cacheKey, items);
   }
 
   const stmtGetTeamDocs = db.prepare(`SELECT asset_id, content_hash, chunk_count, version, indexed_at FROM rag_docs WHERE team_id = ?`);
@@ -570,8 +788,8 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
   const stmtInsertChunk = db.prepare(`
     INSERT INTO rag_chunks (
       chunk_id, team_id, asset_id, chunk_index, section_path, title, kind, slug, folder, version,
-      content, content_hash, term_freq_json, title_tokens_json, doc_len, embedding_model, embedding_blob, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      content, content_hash, term_freq_json, title_tokens_json, doc_len, embedding_model, embedding_blob, updated_at, asset_updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtUpdateChunkVec = db.prepare(`
     UPDATE rag_chunks SET embedding_model = ?, embedding_blob = ?, updated_at = ? WHERE chunk_id = ?
@@ -623,6 +841,37 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
     const sorted = list.slice().sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
     if (sorted.length !== texts.length) throw new Error("Embedding response length mismatch");
     return sorted.map((item) => floatArrayToBuffer(item.embedding));
+  }
+
+  async function callRerankApi(query, documents, topN, cfg) {
+    const resp = await fetchImpl(`${cfg.baseUrl}/rerank`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: cfg.model,
+        query,
+        documents,
+        top_n: topN,
+        return_documents: false,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(`Rerank HTTP ${resp.status}: ${txt.slice(0, 160)}`);
+    }
+    const json = await resp.json();
+    const list = Array.isArray(json?.results) ? json.results : Array.isArray(json?.data) ? json.data : [];
+    return list
+      .map((item) => ({
+        index: Number(item.index),
+        relevanceScore: Number(item.relevance_score ?? item.score ?? 0),
+      }))
+      .filter((item) => Number.isInteger(item.index) && item.index >= 0 && item.index < documents.length)
+      .sort((a, b) => b.relevanceScore - a.relevanceScore);
   }
 
   async function embedTextsCached(texts, cfg) {
@@ -685,6 +934,7 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
   function computeAssetHash(asset) {
     return sha256(
       JSON.stringify([
+        CHUNK_SCHEMA_VERSION,
         asset.kind || "",
         asset.slug || "",
         asset.folder || "",
@@ -694,6 +944,7 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
         asset.fileMeta?.fileName || "",
         asset.linkMeta?.url || "",
         asset.version || 1,
+        Number(asset.updatedAt || asset.createdAt || 0),
       ])
     );
   }
@@ -780,7 +1031,8 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
           bodyToks.length,
           embModel,
           embBlob,
-          now
+          now,
+          Number(asset.updatedAt || asset.createdAt || now)
         );
       });
 
@@ -820,6 +1072,7 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
       totalChunks += Number(row.chunk_count || 0);
     }
     const embeddedChunks = cfg.enabled ? Number(stmtCountEmbedded.get(team.id, cfg.model)?.cnt || 0) : 0;
+    const rrCfg = getRerankCfg();
 
     return {
       teamId: team.id,
@@ -828,9 +1081,11 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
       totalChunks,
       embeddedChunks,
       changed,
-      mode: cfg.enabled ? "hybrid" : "bm25",
+      mode: cfg.enabled ? (rrCfg.enabled ? "hybrid+rerank" : "hybrid") : "bm25",
       embeddingConfigured: cfg.enabled,
       embeddingModel: cfg.enabled ? cfg.model : "",
+      rerankConfigured: rrCfg.enabled,
+      rerankModel: rrCfg.enabled ? rrCfg.model : "",
       docs,
     };
   }
@@ -938,7 +1193,7 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
     const rows = db
       .prepare(
         `SELECT chunk_id, team_id, asset_id, chunk_index, section_path, title, kind, slug, folder, version, content,
-                term_freq_json, title_tokens_json, doc_len, embedding_model, embedding_blob
+                content_hash, term_freq_json, title_tokens_json, doc_len, embedding_model, embedding_blob, asset_updated_at, updated_at
          FROM rag_chunks
          WHERE team_id IN (${teamPh})${kindClause}${folderClause}`
       )
@@ -1056,13 +1311,15 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
       }
     }
 
-    // 3. Fuse rankings (RRF for hybrid, pure BM25 otherwise)
+    // 3. Fuse rankings (RRF for hybrid, pure BM25 otherwise) + Optional Cross-Encoder Rerank
     const limit = Math.max(1, Math.min(20, Number(topK) || 8));
-    let finalCandidates = [];
+    const rerankCfg = getRerankCfg();
+    const recallLimit = rerankCfg.enabled ? Math.min(20, Math.max(limit * 3, 12)) : limit;
+    let recallCandidates = [];
 
     if (activeMode === "hybrid") {
       const fused = fuseHybridRanks(bm25RankedIds, vecRankedIds, 60);
-      finalCandidates = fused.slice(0, limit).map(([id, rrfScore]) => {
+      recallCandidates = fused.slice(0, recallLimit).map(([id, rrfScore]) => {
         const hasKw = bm25Map.has(id);
         const hasSem = vecCosMap.has(id);
         const matchType = hasKw && hasSem ? "hybrid" : hasSem ? "semantic" : "keyword";
@@ -1071,17 +1328,62 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
           rawScore: rrfScore,
           bm25Score: bm25Map.get(id) || 0,
           semanticScore: vecCosMap.get(id) || 0,
+          rerankScore: 0,
           matchType,
         };
       });
     } else {
-      finalCandidates = bm25RankedIds.slice(0, limit).map((id) => ({
+      recallCandidates = bm25RankedIds.slice(0, recallLimit).map((id) => ({
         id,
         rawScore: bm25Map.get(id) || 0,
         bm25Score: bm25Map.get(id) || 0,
         semanticScore: 0,
+        rerankScore: 0,
         matchType: "keyword",
       }));
+    }
+
+    let reranked = false;
+    let finalCandidates = recallCandidates.slice(0, limit);
+    if (rerankCfg.enabled && recallCandidates.length >= 2) {
+      try {
+        const rrKey = sha256(
+          JSON.stringify([
+            rerankCfg.model,
+            rawQuery,
+            limit,
+            recallCandidates.map((c) => {
+              const row = rowById.get(c.id);
+              return `${c.id}:${row?.content_hash || ""}`;
+            }),
+          ])
+        );
+        let ranked = rerankLru.get(rrKey);
+        if (!ranked) {
+          const docs = recallCandidates.map((c) => {
+            const row = rowById.get(c.id);
+            const fPrefix = row?.folder ? `[${row.folder}] ` : "";
+            const secPrefix = row?.section_path ? ` | ${row.section_path}` : "";
+            return `${fPrefix}${row?.title || ""}${secPrefix}\n${row?.content || ""}`.trim().slice(0, 1500);
+          });
+          ranked = await callRerankApi(rawQuery, docs, limit, rerankCfg);
+          if (ranked.length) rememberRerank(rrKey, ranked);
+        }
+        if (ranked && ranked.length) {
+          reranked = true;
+          finalCandidates = ranked.slice(0, limit).map((item) => {
+            const base = recallCandidates[item.index];
+            return {
+              ...base,
+              rerankScore: item.relevanceScore,
+              rawScore: item.relevanceScore,
+            };
+          });
+          activeMode = activeMode === "hybrid" ? "hybrid+rerank" : `${activeMode}+rerank`;
+        }
+      } catch (err) {
+        console.error("[rag-engine] Rerank fallback to base order:", err?.message || err);
+      }
     }
 
     const maxScore = finalCandidates[0]?.rawScore || 1;
@@ -1090,9 +1392,13 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
       const prevRow = r.chunk_index > 0 ? stmtGetNeighbor.get(r.team_id, r.asset_id, r.chunk_index - 1) : null;
       const nextRow = stmtGetNeighbor.get(r.team_id, r.asset_id, r.chunk_index + 1);
       const relScore =
-        cand.matchType === "semantic" && cand.semanticScore > 0
+        reranked && cand.rerankScore > 0
+          ? Math.max(1, Math.min(100, Math.round(cand.rerankScore * 100)))
+          : cand.matchType === "semantic" && cand.semanticScore > 0
           ? Math.max(1, Math.min(100, Math.round(cand.semanticScore * 100)))
           : Math.max(1, Math.min(100, Math.round((cand.rawScore / Math.max(maxScore, 1e-6)) * 100)));
+      const assetUpdatedAt = Number(r.asset_updated_at || r.updated_at || 0);
+      const updatedDate = assetUpdatedAt ? new Date(assetUpdatedAt).toISOString().slice(0, 10) : "";
       return {
         teamId: r.team_id,
         teamName: teamNameMap.get(r.team_id) || r.team_id,
@@ -1102,11 +1408,14 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
         kind: r.kind,
         title: r.title,
         version: Number(r.version || 1),
+        updatedAt: assetUpdatedAt,
+        updatedDate,
         sectionPath: r.section_path,
         chunkIndex: Number(r.chunk_index),
         totalChunks: assetChunkTotals.get(`${r.team_id}:${r.asset_id}`) || 1,
         score: relScore,
         semanticScore: cand.semanticScore ? Number((cand.semanticScore * 100).toFixed(1)) : 0,
+        rerankScore: cand.rerankScore ? Number((cand.rerankScore * 100).toFixed(1)) : 0,
         matchType: cand.matchType,
         rawScore: Number(cand.rawScore.toFixed(4)),
         matchedTerms: matchedTermsMap.get(cand.id) || [],
@@ -1130,6 +1439,8 @@ export function createRagEngine({ dataDir, embeddingConfig = null, fetchImpl = g
       query: rawQuery,
       mode: activeMode,
       embeddingModel: cfg.enabled ? cfg.model : "",
+      reranked,
+      rerankModel: reranked ? rerankCfg.model : "",
       totalChunksSearched: N,
       tookMs: Date.now() - t0,
       hits,
