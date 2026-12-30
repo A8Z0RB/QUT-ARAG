@@ -15,6 +15,7 @@
 | [docs/DECISIONS.md](./docs/DECISIONS.md) | **ADR 决策与已否决方案账本**（为什么这么做、明确不做哪些功能） | 提出新方案、重构或考虑引入新机制前 |
 | [docs/PROGRESS.md](./docs/PROGRESS.md) | **当前上线状态、运维与里程碑**（线上服务、测试门禁、下一步待办） | 接手新对话、准备部署或收尾交接时 |
 | [docs/FRONTEND_DESIGN.md](./docs/FRONTEND_DESIGN.md) | **Alpine Silver × 纯石墨暗色视觉规范**（字号、圆角、主按钮预算） | 修改 `desktop/renderer/*` 任何界面前 |
+| [CONTRIBUTING.md](./CONTRIBUTING.md) | **GitHub 提交与协作规范**（Conventional Commits、分支与提交流程） | 执行 `git commit`、提交 PR 或配置 CI 前 |
 
 > **收尾纪律**：完成重大功能、架构变更或线上部署后，同步更新 `docs/PROGRESS.md`（若涉及结构/决策变更，同步更新 `docs/ARCHITECTURE.md` / `docs/DECISIONS.md`）。
 

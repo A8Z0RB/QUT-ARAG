@@ -1,0 +1,14 @@
+#!/bin/sh
+node -e '
+  const fs = require("node:fs");
+  const msg = fs.readFileSync(process.argv[1], "utf8").split(/\r?\n/)[0].trim();
+  if (/^(Merge |Revert )/.test(msg)) process.exit(0);
+  const re = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore)(\([a-z0-9_-]+\))?!?: .{3,}/;
+  if (!re.test(msg)) {
+    console.error("\n[commit-msg] Invalid commit message:\n  " + msg);
+    console.error("\nExpected Conventional Commits format:\n  <type>(<scope>): <subject>");
+    console.error("  Types: feat | fix | docs | style | refactor | perf | test | build | ci | chore");
+    console.error("  Example: feat(mcp): add activeOverrides envelope\n");
+    process.exit(1);
+  }
+' "$1"

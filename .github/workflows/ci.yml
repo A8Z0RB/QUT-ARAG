@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-lint:
+    name: Syntax, Unit Tests & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax check
+        run: |
+          node --check server/rag-engine.mjs
+          node --check server/mcp-extension.mjs
+          node --check server/collab-service.mjs
+          node --check desktop/main/main.cjs
+          node --check desktop/renderer/dock.js
+
+      - name: Run server RAG & MCP unit tests
+        run: node --test server/rag-engine.test.mjs
+
+      - name: Run desktop contract & MCP installer tests
+        run: node --test desktop/tests/desktop.test.cjs
+
+      - name: Check for accidental secrets
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const patterns = [
+              /th_pat_[A-Za-z0-9_-]{20,}/,
+              /sk-[A-Za-z0-9]{24,}/,
+              /pk-[A-Za-z0-9]{24,}/
+            ];
+            const skip = new Set([".git", "node_modules", "release"]);
+            let hits = 0;
+            function walk(dir) {
+              for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (skip.has(d.name)) continue;
+                const full = path.join(dir, d.name);
+                if (d.isDirectory()) walk(full);
+                else if (/\.(js|cjs|mjs|json|md|yml|yaml|ps1|html|css)$/i.test(d.name)) {
+                  const text = fs.readFileSync(full, "utf8");
+                  for (const re of patterns) {
+                    const m = text.match(re);
+                    if (m && !m[0].includes("mock_secret") && !m[0].includes("test-key")) {
+                      console.error("Potential secret in", full);
+                      hits++;
+                    }
+                  }
+                }
+              }
+            }
+            walk(".");
+            if (hits > 0) process.exit(1);
+            console.log("Secret scan passed (0 leaks).");
+          '
+
+  pr-title:
+    name: Conventional PR Title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title follows Conventional Commits
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          node -e '
+            const title = process.env.PR_TITLE || "";
+            const re = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore)(\([a-z0-9_-]+\))?!?: .{3,}/;
+            if (!re.test(title)) {
+              console.error("Invalid PR title:", title);
+              console.error("Expected Conventional Commit format, e.g. feat(mcp): add override check");
+              process.exit(1);
+            }
+            console.log("PR title valid:", title);
+          '
