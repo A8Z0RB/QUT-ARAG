@@ -32,12 +32,13 @@
 - [x] **与旧 Harness 彻底切割（独立开源栈）**：移除 4,550 行旧 `collab-service.mjs`，建成纯 Node 22 独立服务端（`index.mjs` + `auth-service.mjs` + `space-service.mjs` + `s3-signer.mjs` + `Dockerfile` + `docker-compose.yml`）；VPS 起独立容器 `qut-arag-server` 并无损迁移公共标准库与向量库；桌面端与 MCP 全面去 `cocollab` 化（`qut-arag`、`qar_pat_`、自动清理旧条目）。
 - [x] **桌面端原生交互补齐（P0 + P1 + P2）**：全域上下文右键菜单（文件/目录/空白/侧栏空间/选中文本，含右键一键「替换文件」）、拖入同名文件自动识别升级版本、完整快捷键与鼠标侧键、软件内文件拖拽入目录与 `Ctrl/Shift` 多选、自助修改姓名与密码、退出/删除空间与成员管理、滚动记忆、未保存防误关、上传进度条与代码块一键复制。
 - [x] **受控 AI 迭代护栏与目录结构锁**：MCP 权限与用户实时一致；新增 `patch_team_asset` 局部补丁与 `presign_asset_upload` 样板替换；`save_team_asset` 强制锁定已有条目目录、禁止 AI 发明未定义新目录、启用 50% 防截断护栏，且 MCP 零删除/移动/删目录工具。
+- [x] **高精度冲突检测降噪与公共标准库校准**：`findAssetConflicts` 改为同量纲 + 局部子句上下文匹配（支持 `1.2 m == 1200 mm` 单位归一、斜杠列表展开、CAD 键值变量 `PLOTTRANSPARENCYOVERRIDE` / `90=0` 精确比对、跳过 YAML 元数据头并将 `skill` 纳入检测）；线上 4 份资产升级至 `v2` 对齐全部 5 处实质冲突（全库 12 份资产现为 0 冲突）。
 
 ---
 
 ## 三、质量门禁清单
 
-- 独立服务端端到端（认证 + 三角色 RBAC + 课程空间 + 成员与空间生命周期 + 三层 MCP）与 RAG 单测：`server/server.test.mjs` + `server/rag-engine.test.mjs`（19/19 通过）
+- 独立服务端端到端（认证 + 三角色 RBAC + 课程空间 + 成员与空间生命周期 + 三层 MCP）与 RAG 单测：`server/server.test.mjs` + `server/rag-engine.test.mjs`（20/20 通过）
 - 客户端契约与 MCP 安装器单测：`desktop/tests/desktop.test.cjs`（3/3 通过，含旧 `cocollab` 自动清理验证）
 - Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（15 视口全部通过，含右键菜单与账号安全弹窗，主 CTA ≤ 1、零水平溢出）
 - Windows 完整性级别修复：`scripts/build-win.ps1` 打包后自动执行 `icacls .\release\win-unpacked /setintegritylevel "(OI)(CI)M" /T /Q`，避免继承 `f:\api` 的 `Low Mandatory Level` 导致 SmartScreen 拦截或 Chromium 沙箱报错。

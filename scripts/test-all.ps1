@@ -13,8 +13,10 @@ node --check desktop/renderer/dock.js
 
 Write-Host "==> 2/3 Running Standalone Server, RBAC, RAG & MCP tests..." -ForegroundColor Cyan
 node --test server/server.test.mjs server/rag-engine.test.mjs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> 3/3 Running Desktop contract & MCP installer tests..." -ForegroundColor Cyan
 node --test desktop/tests/desktop.test.cjs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "ALL QUT-ARAG TESTS PASSED" -ForegroundColor Green

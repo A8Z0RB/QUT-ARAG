@@ -1451,23 +1451,226 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
     };
   }
 
-  function extractSpecValues(text) {
+  const CONFLICT_GENERIC_TOKENS = new Set([
+    "纸面", "常用", "模型", "平面", "通用", "标准", "规范", "要求", "单位", "采用",
+    "保持", "严格", "必须", "严禁", "不得", "不应", "建议", "统一", "左右", "以上",
+    "以下", "至少", "优先", "默认", "范围", "常规", "强制", "规则", "设置", "配置",
+    "尺寸", "数值", "比例", "图面", "图纸", "建筑", "设计", "空间", "区域", "要素",
+    "mm", "cm", "px", "pt", "kn", "m2",
+  ]);
+
+  function isMetadataOnlyChunk(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return true;
+    // Pure YAML frontmatter retrieval header (--- 适用场景 / 检索别名 ---)
+    if (/^---\s*\n[\s\S]*?\n---\s*$/.test(raw)) return true;
+    // Strip frontmatter & markdown headings; skip bare title-only chunks with no rule body
+    const stripped = raw
+      .replace(/^---\s*\n[\s\S]*?\n---\s*/g, "")
+      .replace(/^#{1,6}\s+.*$/gm, "")
+      .replace(/[\s|`*_>#-]+/g, "");
+    return stripped.length < 12;
+  }
+
+  function extractTypedSpecs(text) {
     const raw = String(text || "");
-    const found = new Set();
-    // Numeric values with architectural/engineering units (e.g., 0.35mm, 1.20m, 25%, 6.0m, 4500㎡)
-    const unitRe = /\b\d+(?:\.\d+)?\s*(?:mm|cm|m2|m²|㎡|m|%|kN|kn|px|pt|度|层|米|毫米)\b/gi;
+    const specs = [];
+    const seen = new Set();
+
+    const makeCtx = (startIdx, endIdx) => {
+      // Scan backward within the same clause (stop at sentence/semicolon/newline; allow crossing at most one table pipe so column 1 subject is included)
+      let left = startIdx;
+      let crossedPipe = 0;
+      while (left > 0 && startIdx - left < 30) {
+        const ch = raw[left - 1];
+        if (ch === "\n" || ch === "。" || ch === "；" || ch === ";" || ch === "！" || ch === "？") break;
+        if (ch === "|") {
+          crossedPipe++;
+          if (crossedPipe > 1) break;
+        }
+        if ((ch === "，" || ch === ",") && startIdx - left >= 10) break;
+        left--;
+      }
+      // Scan forward tightly within the same clause (stop at comma/semicolon/period/pipe/newline)
+      let right = endIdx;
+      while (right < raw.length && right - endIdx < 16) {
+        const ch = raw[right];
+        if (ch === "\n" || ch === "。" || ch === "；" || ch === ";" || ch === "|" || ch === "，" || ch === ",") break;
+        right++;
+      }
+      const slice = raw.slice(left, right);
+      const toks = tokenizeForRag(slice);
+      const out = new Set();
+      for (const t of toks) {
+        if (t.length < 2) continue;
+        if (/^\d+(?:\.\d+)?$/.test(t)) continue;
+        if (CONFLICT_GENERIC_TOKENS.has(t)) continue;
+        out.add(t);
+      }
+      return out;
+    };
+
+    const pushSpec = (spec) => {
+      if (specs.length >= 36) return;
+      // Keep separate occurrences of the same numeric value in different clauses so each retains its own local subject context
+      if (spec.dim === "kv_param") {
+        const dedupKey = `kv:${spec.key}:${spec.normVal}`;
+        if (seen.has(dedupKey)) return;
+        seen.add(dedupKey);
+      }
+      specs.push(spec);
+    };
+
+    // 1. Key-value CAD/engineering variables (e.g. PLOTTRANSPARENCYOVERRIDE = 2, WIPEOUTFRAME = 0, 90 = 0)
+    const kvRe = /\b([A-Z][A-Z0-9_]{3,28}|90)\s*=\s*([A-Za-z0-9._-]{1,16})\b/g;
     let m;
+    while ((m = kvRe.exec(raw)) !== null) {
+      const key = m[1].toUpperCase();
+      const val = m[2].toLowerCase();
+      if (key === "90" && !/遮罩|组码|背景|mtext|文字/i.test(raw.slice(Math.max(0, m.index - 28), m.index + 28))) {
+        continue;
+      }
+      pushSpec({
+        dim: "kv_param",
+        key,
+        normVal: val,
+        raw: `${key}=${m[2]}`,
+        ctx: makeCtx(m.index, m.index + m[0].length),
+      });
+    }
+
+    // 2. Slash-grouped numeric lists sharing one trailing unit (e.g., "0.35 / 0.18 / 0.09 mm")
+    const groupUnitRe = /(?<![:\d])(\d+(?:\.\d+)?(?:\s*\/\s*\d+(?:\.\d+)?){1,4})\s*(mm|cm|m2|m²|㎡|m|%|kN|kn|px|pt|度|层|米|毫米)\b/gi;
+    while ((m = groupUnitRe.exec(raw)) !== null) {
+      const unitRaw = m[2].toLowerCase();
+      const nums = m[1].split("/").map((s) => s.trim()).filter(Boolean);
+      const ctx = makeCtx(m.index, m.index + m[0].length);
+      for (const numStr of nums) {
+        const parsed = normalizeNumericUnit(numStr, unitRaw);
+        if (parsed) pushSpec({ ...parsed, ctx });
+      }
+    }
+
+    // 3. Individual numeric values with architectural/engineering units (skip scale ratios like "1:1 mm")
+    const unitRe = /(?<![:\d/])(\d+(?:\.\d+)?)\s*(mm|cm|m2|m²|㎡|m|%|kN|kn|px|pt|度|层|米|毫米)\b/gi;
     while ((m = unitRe.exec(raw)) !== null) {
-      found.add(m[0].replace(/\s+/g, "").toLowerCase());
-      if (found.size >= 12) break;
+      const before = raw.slice(Math.max(0, m.index - 6), m.index);
+      if (/\d\s*:\s*$/.test(before)) continue; // skip "1:1 mm", "1:200 m"
+      const parsed = normalizeNumericUnit(m[1], m[2].toLowerCase());
+      if (!parsed) continue;
+      pushSpec({
+        ...parsed,
+        ctx: makeCtx(m.index, m.index + m[0].length),
+      });
     }
-    // Standard CAD/BIM layer identifiers (e.g., A-WALL, S-COL, A-DOOR)
-    const layerRe = /\b[A-Z]{1,3}-[A-Z0-9_]{2,14}\b/g;
-    while ((m = layerRe.exec(raw)) !== null) {
-      found.add(m[0]);
-      if (found.size >= 16) break;
+
+    return specs;
+  }
+
+  function normalizeNumericUnit(numStr, unitLower) {
+    const val = Number(numStr);
+    if (!Number.isFinite(val) || val <= 0) return null;
+    if (unitLower === "mm" || unitLower === "毫米") {
+      const dim = val < 50 ? "length_small" : "length_arch";
+      return { dim, normVal: val, raw: `${numStr}mm` };
     }
-    return [...found];
+    if (unitLower === "cm") {
+      const mm = val * 10;
+      const dim = mm < 50 ? "length_small" : "length_arch";
+      return { dim, normVal: mm, raw: `${numStr}cm` };
+    }
+    if (unitLower === "m" || unitLower === "米") {
+      const mm = Math.round(val * 1000 * 100) / 100;
+      return { dim: "length_arch", normVal: mm, raw: `${numStr}m` };
+    }
+    if (unitLower === "m2" || unitLower === "m²" || unitLower === "㎡") {
+      return { dim: "area", normVal: val, raw: `${numStr}㎡` };
+    }
+    if (unitLower === "%") {
+      return { dim: "percent", normVal: val, raw: `${numStr}%` };
+    }
+    if (unitLower === "pt") {
+      return { dim: "pt", normVal: val, raw: `${numStr}pt` };
+    }
+    if (unitLower === "px") {
+      return { dim: "px", normVal: val, raw: `${numStr}px` };
+    }
+    if (unitLower === "kn") {
+      return { dim: "force", normVal: val, raw: `${numStr}kN` };
+    }
+    if (unitLower === "度" || unitLower === "层") {
+      return { dim: unitLower, normVal: val, raw: `${numStr}${unitLower}` };
+    }
+    return null;
+  }
+
+  function findSpecDivergences(targetSpecs, peerSpecs) {
+    const targetDiff = [];
+    const peerDiff = [];
+    const seenT = new Set();
+    const seenP = new Set();
+
+    const countSharedCtx = (ctxA, ctxB) => {
+      let n = 0;
+      for (const tok of ctxA) {
+        if (ctxB.has(tok)) {
+          n++;
+          if (n >= 2) return n;
+        }
+      }
+      return n;
+    };
+
+    // Helper: check if `specs` already contains an equivalent value on the SAME local topic
+    const hasSameTopicValue = (specs, dim, normVal, refCtx) =>
+      specs.some(
+        (s) =>
+          s.dim === dim &&
+          Math.abs(s.normVal - normVal) < 1e-6 &&
+          countSharedCtx(s.ctx, refCtx) >= 2
+      );
+
+    let hasKvConflict = false;
+    for (const ts of targetSpecs) {
+      for (const ps of peerSpecs) {
+        if (ts.dim !== ps.dim) continue;
+
+        // Case 1: Exact same CAD/engineering variable name with different value (e.g. PLOTTRANSPARENCYOVERRIDE=1 vs 2)
+        if (ts.dim === "kv_param") {
+          if (ts.key === ps.key && ts.normVal !== ps.normVal) {
+            hasKvConflict = true;
+            if (!seenT.has(ts.raw)) { seenT.add(ts.raw); targetDiff.push(ts.raw); }
+            if (!seenP.has(ps.raw)) { seenP.add(ps.raw); peerDiff.push(ps.raw); }
+          }
+          continue;
+        }
+
+        // Case 2: Same physical dimension numeric value divergence on the same local topic
+        if (Math.abs(ts.normVal - ps.normVal) < 1e-6) continue;
+        // Reject wild magnitude mismatches (e.g., 12mm spacing vs 320mm paper width)
+        const ratio = Math.max(ts.normVal, ps.normVal) / Math.max(1e-6, Math.min(ts.normVal, ps.normVal));
+        if (ratio > 4.5) continue;
+
+        // Require local surrounding context around both values to share >= 2 specific domain tokens
+        if (countSharedCtx(ts.ctx, ps.ctx) < 2) continue;
+
+        // Skip if either value already matches identically on the SAME local topic on the other side
+        // (e.g., both list 0.35 / 0.18 / 0.09 mm for three-tier lineweights)
+        if (hasSameTopicValue(peerSpecs, ts.dim, ts.normVal, ts.ctx) || hasSameTopicValue(targetSpecs, ps.dim, ps.normVal, ps.ctx)) {
+          continue;
+        }
+
+        if (!seenT.has(ts.raw)) { seenT.add(ts.raw); targetDiff.push(ts.raw); }
+        if (!seenP.has(ps.raw)) { seenP.add(ps.raw); peerDiff.push(ps.raw); }
+      }
+    }
+
+    return {
+      isValueDiff: targetDiff.length > 0 && peerDiff.length > 0,
+      hasKvConflict,
+      targetDiff: targetDiff.slice(0, 6),
+      peerDiff: peerDiff.slice(0, 6),
+    };
   }
 
   function findAssetConflicts(teams, targetTeamId, targetAssetId, { maxPairs = 5 } = {}) {
@@ -1484,25 +1687,27 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
     }
 
     const teamPh = teamIds.map(() => "?").join(",");
+    // Include skills too so conflicts between Skills and Public Standard Library norms are caught
     const allRows = db
       .prepare(
         `SELECT chunk_id, team_id, asset_id, chunk_index, section_path, title, kind, slug, folder, version, content,
                 term_freq_json, embedding_model, embedding_blob, asset_updated_at, updated_at
          FROM rag_chunks
-         WHERE team_id IN (${teamPh}) AND kind NOT IN ('skill', 'workflow')`
+         WHERE team_id IN (${teamPh})`
       )
       .all(...teamIds);
 
     const targetRows = [];
     const peerRows = [];
     for (const r of allRows) {
+      if (isMetadataOnlyChunk(r.content)) continue;
       let tf = {};
       try { tf = JSON.parse(r.term_freq_json || "{}"); } catch {}
       const tokenSet = new Set(Object.keys(tf));
       const enriched = {
         ...r,
         tokenSet,
-        specValues: extractSpecValues(r.content),
+        typedSpecs: extractTypedSpecs(r.content),
       };
       if (r.team_id === targetTeamId && r.asset_id === targetAssetId) {
         targetRows.push(enriched);
@@ -1515,17 +1720,17 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
       return { targetAssetId, checkedChunks: targetRows.length, conflicts: [] };
     }
 
-    // Prioritize chunks containing numeric specs, tables, or normative rules (up to 6 chunks)
+    // Prioritize chunks containing numeric/variable specs, tables, or normative rules (up to 8 chunks)
     const prioritizedTargets = targetRows
       .slice()
       .sort((a, b) => {
         const scoreChunk = (row) =>
-          row.specValues.length * 3 +
+          row.typedSpecs.length * 3 +
           (/\|/.test(row.content) ? 2 : 0) +
-          (/不得|不应|必须|建议|线宽|图层|柱距|净宽|间距|限值/.test(row.content) ? 2 : 0);
+          (/不得|不应|必须|严禁|建议|线宽|图层|柱距|净宽|间距|限值/.test(row.content) ? 2 : 0);
         return scoreChunk(b) - scoreChunk(a);
       })
-      .slice(0, 6);
+      .slice(0, 8);
 
     const bestByPeerAsset = new Map();
     for (const tc of prioritizedTargets) {
@@ -1547,15 +1752,23 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
         }
 
         const sim = hasVec ? 0.65 * cosSim + 0.35 * tokSim : tokSim;
-        const threshold = hasVec ? 0.52 : 0.24;
-        if (sim < threshold) continue;
+        const div = findSpecDivergences(tc.typedSpecs, pc.typedSpecs);
 
-        const tValSet = new Set(tc.specValues);
-        const pValSet = new Set(pc.specValues);
-        const targetDiff = tc.specValues.filter((v) => !pValSet.has(v));
-        const peerDiff = pc.specValues.filter((v) => !tValSet.has(v));
-        const isValueDiff = targetDiff.length > 0 && peerDiff.length > 0;
-        const rankScore = sim + (isValueDiff ? 0.25 : 0);
+        // High-precision gating:
+        // 1. Exact CAD/engineering KV conflict (e.g., PLOTTRANSPARENCYOVERRIDE=1 vs 2) passes even at moderate sim
+        // 2. Context-aligned same-dimension numeric divergence requires genuine topic similarity
+        // 3. Topic overlap without value divergence requires very high lexical + semantic overlap (near-duplicate)
+        let matched = false;
+        if (div.hasKvConflict) {
+          matched = hasVec ? sim >= 0.36 : tokSim >= 0.10;
+        } else if (div.isValueDiff) {
+          matched = hasVec ? (sim >= 0.54 && tokSim >= 0.14) : tokSim >= 0.24;
+        } else {
+          matched = hasVec ? (cosSim >= 0.84 && tokSim >= 0.42) : tokSim >= 0.55;
+        }
+        if (!matched) continue;
+
+        const rankScore = sim + (div.hasKvConflict ? 0.45 : div.isValueDiff ? 0.28 : 0);
 
         const peerKey = `${pc.team_id}:${pc.asset_id}`;
         const prev = bestByPeerAsset.get(peerKey);
@@ -1573,13 +1786,13 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
             peerVersion: Number(pc.version || 1),
             peerUpdatedDate: peerUpdatedAt ? new Date(peerUpdatedAt).toISOString().slice(0, 10) : "",
             similarity: Math.min(100, Math.round(sim * 100)),
-            divergenceType: isValueDiff ? "value_diff" : "topic_overlap",
+            divergenceType: div.isValueDiff ? "value_diff" : "topic_overlap",
             targetSection: tc.section_path || "",
             targetExcerpt: String(tc.content || "").slice(0, 220),
             peerSection: pc.section_path || "",
             peerExcerpt: String(pc.content || "").slice(0, 220),
-            targetValues: targetDiff.slice(0, 6),
-            peerValues: peerDiff.slice(0, 6),
+            targetValues: div.targetDiff,
+            peerValues: div.peerDiff,
           });
         }
       }

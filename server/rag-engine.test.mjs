@@ -1201,3 +1201,106 @@ test("getTeamVectorMap projects 1024D chunk vectors & blind spots to 2D PCA coor
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("findAssetConflicts denoises frontmatter/cross-dimension false positives while catching doc-vs-skill real conflicts", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qut-arag-conflict-denoise-"));
+  const engine = createRagEngine({ dataDir: dir, embeddingConfig: { apiKey: "" }, rerankConfig: { enabled: false } });
+  try {
+    const team = {
+      id: "t-std",
+      name: "公共标准库",
+      isStandardLibrary: true,
+      assets: [
+        {
+          id: "doc-cad",
+          kind: "doc",
+          folder: "01_制图与建模规范",
+          title: "CAD 底图、三档线宽与图层通用基线",
+          version: 2,
+          content: [
+            "---",
+            "适用场景: CAD 建筑方案底图初始化、图层命名、纸上线宽配置",
+            "检索别名: 图层名 / 三档线宽 / 0.35mm / 0.18mm / 0.09mm / A-FURN",
+            "---",
+            "# CAD 底图、三档线宽与图层通用基线",
+            "## 1. 线宽与打印参数",
+            "模型空间统一采用 1:1 mm，纸上线宽严格分三档：粗线 0.35 mm、中线 0.18 mm、细线 0.09 mm。",
+            "打印透明图层时开启 PLOTTRANSPARENCYOVERRIDE = 2，房间名文字严禁开启白底遮罩（组码 90=0）。",
+            "楼梯剖切折断线 A-STAIR-CUT 采用单条细实线 0.09 mm 加闪电 Z 形折断。",
+          ].join("\n"),
+        },
+        {
+          id: "doc-board",
+          kind: "doc",
+          folder: "02_排版与出图规范",
+          title: "建筑展板与骑马订规范",
+          version: 1,
+          content: [
+            "---",
+            "适用场景: 建筑课程设计展板与项目册排版",
+            "检索别名: A1展板 / 骑马订 / 出血 / 图间净距",
+            "---",
+            "## 1. 展板与骑马订印前参数",
+            "A1 展板图间净距至少 12 mm；A3 骑马订采用 SRA3（450 × 320 mm）输出，四周预留 3 mm 出血。",
+          ].join("\n"),
+        },
+        {
+          id: "doc-check",
+          kind: "doc",
+          folder: "自检清单",
+          title: "交付前自检清单",
+          version: 1,
+          content: [
+            "## 1. 出图核查表",
+            "模型 1:1 mm，三档线宽 0.35 / 0.18 / 0.09 mm；楼层平面按本层完成面上 1200 mm 剖切，A1 展板图间净距 ≥ 12 mm，骑马订 3 mm 出血。",
+          ].join("\n"),
+        },
+        {
+          id: "doc-plan",
+          kind: "doc",
+          folder: "01_制图与建模规范",
+          title: "总平面与楼层平面规范",
+          version: 1,
+          content: [
+            "## 1. 剖切高度与文字",
+            "楼层平面图按本层完成面上 +1.2 m 剖切，切墙柱重、门窗投影次之、家具轻。",
+          ].join("\n"),
+        },
+        {
+          id: "skill-conflict",
+          kind: "skill",
+          folder: "",
+          title: "Skill: 旧版 CAD 绘图脚本（含冲突）",
+          version: 1,
+          content: [
+            "## 1. 旧版楼梯与打印配置",
+            "楼梯剖切折断线 A-STAIR-CUT 采用 45 度双线 0.18 mm；导出 PDF 时设置 PLOTTRANSPARENCYOVERRIDE = 1；房间名压线处开启文字白底遮罩 90=3。",
+          ].join("\n"),
+        },
+      ],
+    };
+
+    // 1. Clean docs with different domains / equivalent units (1.2 m == 1200 mm) / grouped lists (0.35 / 0.18 / 0.09 mm) must have 0 false conflicts
+    const boardRes = engine.findAssetConflicts([team], team.id, "doc-board");
+    assert.equal(boardRes.conflicts.length, 0, `Expected 0 false conflicts for doc-board, got: ${JSON.stringify(boardRes.conflicts)}`);
+
+    const planRes = engine.findAssetConflicts([team], team.id, "doc-plan");
+    assert.equal(planRes.conflicts.length, 0, `Expected 0 false conflicts for doc-plan (1.2m == 1200mm), got: ${JSON.stringify(planRes.conflicts)}`);
+
+    // 2. Real conflicts between doc-cad and skill-conflict (PLOTTRANSPARENCYOVERRIDE=2 vs 1, 90=0 vs 90=3, A-STAIR-CUT 0.09mm vs 0.18mm) MUST be caught!
+    const cadRes = engine.findAssetConflicts([team], team.id, "doc-cad");
+    assert.equal(cadRes.conflicts.length, 1, `Expected exactly 1 real conflict (vs skill-conflict), got: ${JSON.stringify(cadRes.conflicts)}`);
+    const top = cadRes.conflicts[0];
+    assert.equal(top.peerAssetId, "skill-conflict");
+    assert.equal(top.divergenceType, "value_diff");
+    assert.ok(top.targetValues.includes("PLOTTRANSPARENCYOVERRIDE=2"), `targetValues=${JSON.stringify(top.targetValues)}`);
+    assert.ok(top.peerValues.includes("PLOTTRANSPARENCYOVERRIDE=1"), `peerValues=${JSON.stringify(top.peerValues)}`);
+    assert.ok(top.targetValues.includes("90=0"), `targetValues=${JSON.stringify(top.targetValues)}`);
+    assert.ok(top.peerValues.includes("90=3"), `peerValues=${JSON.stringify(top.peerValues)}`);
+    assert.ok(top.targetValues.includes("0.09mm"), `targetValues=${JSON.stringify(top.targetValues)}`);
+    assert.ok(top.peerValues.includes("0.18mm"), `peerValues=${JSON.stringify(top.peerValues)}`);
+  } finally {
+    engine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
