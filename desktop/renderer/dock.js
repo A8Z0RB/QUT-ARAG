@@ -1131,7 +1131,7 @@
           <div class="micro tabular">${headerSub}</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" id="btnRagInsights" class="btn ghost sm">检索盲区</button>
+          <button type="button" id="btnRagInsights" class="btn ghost sm" title="查看检索日志、知识盲区并运行 20 题黄金评测">检索评测</button>
           ${!isStandard || isAdmin ? `<button type="button" id="btnTeamMembers" class="btn ghost sm">${isStandard ? "管理" : "成员"}</button>` : ""}
           ${canWrite ? `<button type="button" id="btnNewAsset" class="btn primary sm">上传</button>` : ""}
         </div>
@@ -2905,6 +2905,29 @@
     });
   }
 
+  const GOLDEN_EVAL_CASES = [
+    { id: "Q01", group: "CAD线宽", query: "CAD 纸上三档线宽分别是多少？墙体门窗家具各用哪档", expectTitle: "CAD 底图", expectTerms: ["0.35", "0.18", "0.09"] },
+    { id: "Q02", group: "CAD线宽", query: "实体线宽能不能覆盖 ByDefault -3 ByLayer", expectTitle: "CAD 底图", expectTerms: ["ByLayer", "-3"] },
+    { id: "Q03", group: "CAD脚本", query: "AutoLISP 执行 HATCH 填充跑错图层 HPLAYER 怎么设置", expectTitle: "CAD 底图", expectTerms: ["HPLAYER", "."] },
+    { id: "Q04", group: "CAD脚本", query: "WIPEOUT 遮罩隐藏边框和画遮罩前关闭对象捕捉", expectTitle: "CAD 底图", expectTerms: ["WIPEOUTFRAME", "OSMODE"] },
+    { id: "Q05", group: "文字字高", query: "1:200 房间文字模型字高 480mm 文字白底背景遮罩", expectTitle: "CAD 底图", expectTerms: ["480", "2.4"] },
+    { id: "Q06", group: "平面总平", query: "总平面图和楼层平面图 阴影 室外 30% 不透明度 区别", expectTitle: "总平面图", expectTerms: ["30%", "阴影"] },
+    { id: "Q07", group: "平面标注", query: "剖切符号标在哪一层 尺寸链 mm 标高 m", expectTitle: "总平面图", expectTerms: ["首层", "mm"] },
+    { id: "Q08", group: "净高复核", query: "斜屋顶 楼梯下方 净高 低于多少不能当主通道", expectTitle: "总平面图", expectTerms: ["2200", "2.20"] },
+    { id: "Q09", group: "人体工学", query: "轮椅无障碍通行净宽 回转区尺寸 主通道宽度", expectTitle: "室内家具", expectTerms: ["900", "1500", "1200"] },
+    { id: "Q10", group: "家具图块", query: "靠墙家具图块 独立桌椅图块 基点 缩放比例", expectTitle: "室内家具", expectTerms: ["基点", "1.0"] },
+    { id: "Q11", group: "正剖面", query: "正剖面 双跑楼梯 剖切线 坡屋顶 钢屋架 芬克桁架", expectTitle: "立面图", expectTerms: ["剖一见一", "芬克桁架"] },
+    { id: "Q12", group: "剖透视", query: "Arctic 白模 剖透视 补建模图层 248 黑边错台 配准", expectTitle: "立面图", expectTerms: ["248,248,248", "Arctic"] },
+    { id: "Q13", group: "Rhino建模", query: "Rhino 薄楼板开洞 禁用布尔相减 CreatePlanarBreps CreateExtrusion", expectTitle: "Rhino", expectTerms: ["CreatePlanarBreps", "CreateExtrusion"] },
+    { id: "Q14", group: "轴测爆炸", query: "分层爆炸轴测图 竖向分离 旋转单层 漂浮构件", expectTitle: "Rhino", expectTerms: ["旋转", "漂浮构件"] },
+    { id: "Q15", group: "展板排版", query: "A1 展板 主图名 正文 字号 20pt 16pt 图间净距", expectTitle: "建筑展板", expectTerms: ["20 pt", "16 pt", "12 mm"] },
+    { id: "Q16", group: "骑马订", query: "A3 骑马订 SRA3 出血 3mm 小册子拼版", expectTitle: "建筑展板", expectTerms: ["SRA3", "3 mm"] },
+    { id: "Q17", group: "改图顺序", query: "成品图抹线 白块遮错 正确改图顺序 建副本", expectTitle: "建筑展板", expectTerms: ["副本", "白块"] },
+    { id: "Q18", group: "盲区探测", query: "地下车库汽车坡道最大纵坡和缓坡段长度", expectGap: true },
+    { id: "Q19", group: "盲区探测", query: "高层建筑消防车登高操作场地长度宽度距外墙距离", expectGap: true },
+    { id: "Q20", group: "盲区探测", query: "幼儿园活动室最小使用面积和窗台高度规范", expectGap: true },
+  ];
+
   async function openRagInsightsModal(team, canWrite = true) {
     let data = null;
     try {
@@ -2916,8 +2939,14 @@
     const zeroHits = data.zeroHitQueries || [];
     const recent = data.recentQueries || [];
 
+    const fmtMode = (m) => {
+      if (m === "hybrid+rerank") return "混合+精排";
+      if (m === "hybrid") return "混合";
+      return "BM25";
+    };
+
     openModal({
-      title: "检索日志与知识盲区",
+      title: "检索日志、盲区与评测",
       wide: true,
       bodyHtml: `
         <div class="row-flex" style="margin-bottom:12px;">
@@ -2926,8 +2955,13 @@
             向量覆盖 ${st.embeddedChunks || 0}/${st.totalChunks || 0} 片段 ·
             累计检索 ${data.totalSearches || 0} 次
           </div>
-          ${canWrite && st.embeddingConfigured ? `<button type="button" id="btnWarmVecs" class="btn sm">预热向量</button>` : ""}
+          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+            <button type="button" id="btnRunGoldenEval" class="btn sm" title="运行 20 题建筑知识库黄金检索评测">一键评测</button>
+            ${canWrite && st.embeddingConfigured ? `<button type="button" id="btnWarmVecs" class="btn ghost sm">预热向量</button>` : ""}
+          </div>
         </div>
+
+        <div id="ragEvalPanel" style="display:none;margin-bottom:16px;"></div>
 
         <div class="section-bar" style="margin-bottom:8px;">
           <span style="font-weight:600;font-size:13px;">知识盲区（0 命中查询）</span>
@@ -2964,7 +2998,7 @@
                     (r) => `<div class="list-row" style="cursor:default;">
                       <div class="row-main">
                         <div class="row-title">${esc(r.query)}</div>
-                        <div class="row-sub tabular">${r.source === "mcp" ? "外部 Agent" : "侧栏"} · ${r.mode === "hybrid" ? "混合" : "BM25"} · ${fmtDate(r.createdAt)}</div>
+                        <div class="row-sub tabular">${r.source === "mcp" ? "外部 Agent" : "侧栏"} · ${fmtMode(r.mode)} · ${fmtDate(r.createdAt)}</div>
                       </div>
                       <span class="micro tabular">${r.hitCount > 0 ? `命中 ${r.hitCount}` : "未命中"}</span>
                     </div>`
@@ -2975,7 +3009,108 @@
       `,
       footHtml: `<button type="button" class="btn" id="riClose">关闭</button>`,
       onMount: (body, foot) => {
-        foot.querySelector("#riClose").onclick = closeModal;
+        let modalClosed = false;
+        foot.querySelector("#riClose").onclick = () => { modalClosed = true; closeModal(); };
+        body.querySelector("#btnRunGoldenEval")?.addEventListener("click", async (ev) => {
+          const btn = ev.currentTarget;
+          const panel = body.querySelector("#ragEvalPanel");
+          if (!panel) return;
+          btn.disabled = true;
+          btn.textContent = "评测中…";
+          panel.style.display = "block";
+          const rows = [];
+          let posPass = 0;
+          let posTotal = 0;
+          let gapClean = 0;
+          let gapTotal = 0;
+          let totalMs = 0;
+
+          const renderEvalPanel = (done = false, curIdx = 0) => {
+            const pct = posTotal ? Math.round((posPass / posTotal) * 100) : 0;
+            const avgMs = rows.length ? Math.round(totalMs / rows.length) : 0;
+            panel.innerHTML = `
+              <div class="section-bar" style="margin-bottom:8px;">
+                <span style="font-weight:600;font-size:13px;">${done ? "20 题黄金评测结果" : `正在运行黄金评测 (${curIdx}/${GOLDEN_EVAL_CASES.length})…`}</span>
+                <span class="micro tabular">正向通过 ${posPass}/${posTotal} (${pct}%) · 盲区拦截 ${gapClean}/${gapTotal} · 均耗 ${avgMs} ms</span>
+              </div>
+              <div class="md-table-wrap" style="margin:0;max-height:260px;overflow-y:auto;">
+                <table class="md-table">
+                  <thead>
+                    <tr><th>题号</th><th>类别</th><th>Top1 命中与得分</th><th>结论</th></tr>
+                  </thead>
+                  <tbody>
+                    ${rows
+                      .map((r) => {
+                        const statusStyle =
+                          r.status === "PASS"
+                            ? "color:var(--cc-ink-1);"
+                            : r.status === "GAP_OK"
+                            ? "color:var(--cc-mist);"
+                            : "color:var(--cc-err);";
+                        const statusLabel = r.status === "PASS" ? "通过" : r.status === "GAP_OK" ? "盲区拦截" : r.status === "GAP_LEAK" ? "低分残留" : "未命中";
+                        return `<tr>
+                          <td class="mono">${esc(r.id)}</td>
+                          <td>${esc(r.group)}</td>
+                          <td>${esc(r.topLabel)}</td>
+                          <td style="${statusStyle}white-space:nowrap;">${statusLabel}</td>
+                        </tr>`;
+                      })
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            `;
+          };
+
+          renderEvalPanel(false, 0);
+          for (let i = 0; i < GOLDEN_EVAL_CASES.length; i++) {
+            if (modalClosed) return;
+            const c = GOLDEN_EVAL_CASES[i];
+            const t0 = performance.now();
+            try {
+              const res = await api.apiCall(`/api/collab/teams/${team.id}/rag/search`, "POST", {
+                query: c.query,
+                topK: 3,
+                includeStandard: true,
+              });
+              const ms = Math.round(performance.now() - t0);
+              totalMs += ms;
+              const hits = res.hits || [];
+              const top1 = hits[0];
+              const topText = hits.map((h) => `${h.title}\n${h.content}`).join("\n").toLowerCase();
+              if (c.expectGap) {
+                gapTotal++;
+                const clean = hits.length === 0;
+                if (clean) gapClean++;
+                rows.push({
+                  id: c.id,
+                  group: c.group,
+                  topLabel: top1 ? `${top1.title} (${top1.score}分 · ${ms}ms)` : `0 命中 · 已记入盲区 (${ms}ms)`,
+                  status: clean ? "GAP_OK" : "GAP_LEAK",
+                });
+              } else {
+                posTotal++;
+                const titleOk = hits.some((h) => String(h.title || "").includes(c.expectTitle));
+                const termsOk = (c.expectTerms || []).every((t) => topText.includes(t.toLowerCase()));
+                const ok = titleOk && termsOk;
+                if (ok) posPass++;
+                rows.push({
+                  id: c.id,
+                  group: c.group,
+                  topLabel: top1 ? `${top1.title} (${top1.score}分 · ${ms}ms)` : `0 命中 (${ms}ms)`,
+                  status: ok ? "PASS" : "FAIL",
+                });
+              }
+            } catch (err) {
+              rows.push({ id: c.id, group: c.group, topLabel: cleanErr(err), status: "FAIL" });
+            }
+            renderEvalPanel(false, i + 1);
+          }
+          renderEvalPanel(true, GOLDEN_EVAL_CASES.length);
+          btn.disabled = false;
+          btn.textContent = "重新评测";
+          mapCache.delete(team.id);
+        });
         body.querySelector("#btnWarmVecs")?.addEventListener("click", async (ev) => {
           const btn = ev.currentTarget;
           btn.disabled = true;
@@ -2984,7 +3119,7 @@
             const updated = await api.apiCall(`/api/collab/teams/${team.id}/rag/reindex`, "POST", {});
             state.activeTeamRagStatus = updated;
             showToast(`向量已同步（${updated.embeddedChunks}/${updated.totalChunks} 片段）`);
-            openRagInsightsModal(team);
+            openRagInsightsModal(team, canWrite);
           } catch (err) {
             btn.disabled = false;
             btn.textContent = "预热向量";

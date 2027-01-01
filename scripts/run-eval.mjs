@@ -135,7 +135,9 @@ async function main() {
     console.log("需优化条目:");
     for (const f of failures) console.log(`  - ${f.id}: ${f.query} (Top1=${f.top1}, 缺=${f.missingTerms.join(",")})`);
   }
-  console.log("库外盲区探测参考 (低分即代表当前确实尚未覆盖):");
+  console.log("库外盲区探测 (期望 0 命中并自动记录盲区):");
+  const cleanGaps = gapResults.filter((g) => g.topScore === 0).length;
+  console.log(`盲区纯净拦截率: ${cleanGaps}/${gapResults.length}`);
   for (const g of gapResults) {
     console.log(`  - ${g.id}: ${g.query} -> Top1=${g.topTitle}`);
   }

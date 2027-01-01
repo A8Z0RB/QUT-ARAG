@@ -22,6 +22,7 @@ const DEFAULT_EMBEDDING_BASE_URL = "https://api.siliconflow.cn/v1";
 const DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3";
 const DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-v2-m3";
 const MIN_SEMANTIC_COSINE = 0.34;
+const MIN_RERANK_SCORE = 0.15;
 const MAX_EMBED_BATCH = 16;
 const MAX_CHUNKS_EMBED_PER_SEARCH = 48;
 
@@ -746,7 +747,9 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
     const model = String(
       rerankConfig?.model ?? process.env.RAG_RERANK_MODEL ?? DEFAULT_RERANK_MODEL
     ).trim();
-    return { enabled: !disabledByFlag && Boolean(apiKey && baseUrl && model), baseUrl, apiKey, model };
+    const rawMin = Number(rerankConfig?.minScore ?? process.env.RAG_MIN_RERANK_SCORE ?? MIN_RERANK_SCORE);
+    const minScore = Number.isFinite(rawMin) && rawMin >= 0 && rawMin < 1 ? rawMin : MIN_RERANK_SCORE;
+    return { enabled: !disabledByFlag && Boolean(apiKey && baseUrl && model), baseUrl, apiKey, model, minScore };
   }
 
   const queryVecLru = new Map();
@@ -1371,7 +1374,8 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
         }
         if (ranked && ranked.length) {
           reranked = true;
-          finalCandidates = ranked.slice(0, limit).map((item) => {
+          const kept = ranked.filter((item) => item.relevanceScore >= rerankCfg.minScore);
+          finalCandidates = kept.slice(0, limit).map((item) => {
             const base = recallCandidates[item.index];
             return {
               ...base,

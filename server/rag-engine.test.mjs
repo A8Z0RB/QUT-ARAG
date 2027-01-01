@@ -624,6 +624,14 @@ test("Rerank refines hybrid retrieval order, caches repeated calls, and graceful
     if (String(url).endsWith("/rerank")) {
       rerankCalls++;
       if (failRerank) return { ok: false, status: 503, text: async () => "Rerank Down" };
+      // Low-relevance query returns < 0.15 so noise-floor drops it to 0 hits
+      if (String(body.query || "").includes("车库坡道")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ results: body.documents.map((_d, index) => ({ index, relevance_score: 0.04 })) }),
+        };
+      }
       // Promote the document mentioning "楼梯梯段净宽" to #1
       const results = body.documents.map((doc, index) => ({
         index,
@@ -662,6 +670,13 @@ test("Rerank refines hybrid retrieval order, caches repeated calls, and graceful
     const res2 = await engine.searchTeams([team], { query: "楼梯净宽 疏散", topK: 2 });
     assert.equal(rerankCalls, 1);
     assert.equal(res2.hits[0].assetId, "c2");
+
+    // Irrelevant query with rerankScore < 0.15 is filtered out to 0 hits & recorded as blind spot
+    const resGap = await engine.searchTeams([team], { query: "地下车库坡道 疏散", topK: 2 });
+    assert.equal(resGap.mode, "hybrid+rerank");
+    assert.equal(resGap.hits.length, 0);
+    const ins = engine.getTeamSearchInsights("t-rr");
+    assert.ok(ins.zeroHitQueries.some((z) => z.query === "地下车库坡道 疏散"));
 
     // Upstream failure falls back cleanly to hybrid without throwing
     failRerank = true;
