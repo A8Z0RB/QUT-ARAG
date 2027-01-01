@@ -42,6 +42,9 @@
     ragQuery: "",
     ragResult: null,
     ragLoading: false,
+    teamLoading: false,
+    mcpLoading: false,
+    refreshingAll: false,
     skillTargets: ["universal"],
     skillTargetCatalog: [],
     localSkills: [],
@@ -392,7 +395,32 @@
     });
   }
 
-  // ---- Data Loading ----
+  // ---- Async Loading & SWR Cache Helpers ----
+  const teamCache = new Map(); // teamId -> { detail, ragStatus, ts }
+  let teamReqSeq = 0;
+  let ragReqSeq = 0;
+  let mcpReqSeq = 0;
+
+  function renderSkeletonBlock(title = "加载中…") {
+    return `
+      <div class="section-bar">
+        <div style="min-width:0;">
+          <div class="skel skel-title" aria-label="${esc(title)}"></div>
+          <div class="skel skel-sub" style="margin-top:8px;"></div>
+        </div>
+      </div>
+      <div class="list-box">
+        ${Array.from({ length: 5 }, (_, i) => `
+          <div class="skel-row">
+            <div class="skel skel-line" style="width:${52 - i * 5}%;"></div>
+            <div class="skel skel-meta"></div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  // ---- Data Loading (Non-Blocking Async + SWR) ----
   async function loadAllData() {
     const base = await api.getState();
     state.serverUrl = base.serverUrl;
@@ -416,8 +444,32 @@
       state.activeTeamId = state.teams[0]?.id || "";
       if (state.activeTeamId) api.setActiveTeam(state.activeTeamId).catch(() => {});
     }
-    await Promise.all([refreshActiveTeam(), refreshPatTokens(), refreshLocalSkills(), refreshMcpClients()]);
+
+    // Paint shell immediately with cached data or calm skeleton; load details asynchronously
+    const cached = state.activeTeamId ? teamCache.get(state.activeTeamId) : null;
+    if (cached) {
+      state.activeTeamDetail = cached.detail;
+      state.activeTeamRagStatus = cached.ragStatus;
+      state.teamLoading = false;
+    } else {
+      state.activeTeamDetail = null;
+      state.activeTeamRagStatus = null;
+      state.teamLoading = Boolean(state.activeTeamId);
+    }
     renderShell();
+
+    // High-priority: active space detail & RAG status
+    refreshActiveTeam().then(() => {
+      if (state.user) renderShell();
+    });
+
+    // Background async: local Skills, PAT tokens, MCP client scan
+    Promise.all([refreshLocalSkills(), refreshPatTokens(), refreshMcpClients()]).then(() => {
+      if (!state.user) return;
+      if (state.activeView === "mcp" || (state.activeView === "cloud" && state.activeLibraryTab === "skills")) {
+        renderMainContent();
+      }
+    });
   }
 
   async function refreshMcpClients() {
@@ -429,22 +481,43 @@
     }
   }
 
-  async function refreshActiveTeam() {
-    if (!state.activeTeamId) {
+  async function refreshActiveTeam(targetId = state.activeTeamId) {
+    const tid = String(targetId || "").trim();
+    const seq = ++teamReqSeq;
+    if (!tid) {
       state.activeTeamDetail = null;
       state.activeTeamRagStatus = null;
+      state.teamLoading = false;
       return;
     }
+    const hasCache = teamCache.has(tid);
+    if (!hasCache) state.teamLoading = true;
     try {
       const [teamRes, ragRes] = await Promise.all([
-        api.apiCall(`/api/collab/teams/${state.activeTeamId}`),
-        api.apiCall(`/api/collab/teams/${state.activeTeamId}/rag/status`).catch(() => null),
+        api.apiCall(`/api/collab/teams/${tid}`),
+        api.apiCall(`/api/collab/teams/${tid}/rag/status`).catch(() => null),
       ]);
-      state.activeTeamDetail = teamRes.team || null;
-      state.activeTeamRagStatus = ragRes || null;
+      const detail = teamRes.team || null;
+      const ragStatus = ragRes || null;
+      if (detail) {
+        teamCache.set(tid, { detail, ragStatus, ts: Date.now() });
+        const idx = state.teams.findIndex((t) => t.id === tid);
+        if (idx >= 0) {
+          state.teams[idx] = { ...state.teams[idx], assetCount: (detail.assets || []).length, name: detail.name };
+        }
+      }
+      // Drop stale response if user already switched to another space
+      if (seq !== teamReqSeq || state.activeTeamId !== tid) return;
+      state.activeTeamDetail = detail;
+      state.activeTeamRagStatus = ragStatus;
     } catch {
-      state.activeTeamDetail = null;
-      state.activeTeamRagStatus = null;
+      if (seq !== teamReqSeq || state.activeTeamId !== tid) return;
+      if (!hasCache) {
+        state.activeTeamDetail = null;
+        state.activeTeamRagStatus = null;
+      }
+    } finally {
+      if (seq === teamReqSeq) state.teamLoading = false;
     }
   }
 
@@ -483,8 +556,10 @@
 
   async function runRagSearch(rawQuery) {
     const q = String(rawQuery || "").trim();
+    const seq = ++ragReqSeq;
+    const tid = state.activeTeamId;
     state.ragQuery = q;
-    if (!q || !state.activeTeamId) {
+    if (!q || !tid) {
       state.ragResult = null;
       state.ragLoading = false;
       renderMainContent();
@@ -495,18 +570,23 @@
     try {
       const kinds = state.activeLibraryTab === "skills" ? ["skill", "workflow"] : [];
       const folder = state.activeLibraryTab === "files" && state.ragScopeCurrentFolder && state.currentFolder ? state.currentFolder : "";
-      state.ragResult = await api.apiCall(`/api/collab/teams/${state.activeTeamId}/rag/search`, "POST", {
+      const res = await api.apiCall(`/api/collab/teams/${tid}/rag/search`, "POST", {
         query: q,
         kinds,
         folder,
         topK: 8,
       });
+      if (seq !== ragReqSeq || state.activeTeamId !== tid) return;
+      state.ragResult = res;
     } catch (err) {
+      if (seq !== ragReqSeq) return;
       state.ragResult = null;
       showToast(err);
     } finally {
-      state.ragLoading = false;
-      renderMainContent();
+      if (seq === ragReqSeq) {
+        state.ragLoading = false;
+        renderMainContent();
+      }
     }
   }
 
@@ -560,17 +640,34 @@
 
     const wireSpaceSwitch = (container) => {
       container?.querySelectorAll("[data-side-team]").forEach((el) => {
-        el.onclick = async () => {
-          state.activeTeamId = el.dataset.sideTeam;
+        el.onclick = () => {
+          const nextId = el.dataset.sideTeam;
+          if (!nextId) return;
+          state.activeTeamId = nextId;
           state.ragQuery = "";
           state.ragResult = null;
+          state.ragLoading = false;
+          state.detailSourceMode = false;
           resetFolderSelectionState();
-          api.setActiveTeam(state.activeTeamId).catch(() => {});
+          api.setActiveTeam(nextId).catch(() => {});
           if (state.activeView === "asset_detail" || state.activeView === "members") {
             state.activeView = "cloud";
           }
-          await refreshActiveTeam();
+          // Instant UI switch using SWR cache or skeleton shimmer
+          const cached = teamCache.get(nextId);
+          if (cached) {
+            state.activeTeamDetail = cached.detail;
+            state.activeTeamRagStatus = cached.ragStatus;
+            state.teamLoading = false;
+          } else {
+            state.activeTeamDetail = null;
+            state.activeTeamRagStatus = null;
+            state.teamLoading = true;
+          }
           renderShell();
+          refreshActiveTeam(nextId).then(() => {
+            if (state.activeTeamId === nextId && state.user) renderShell();
+          });
         };
       });
     };
@@ -685,6 +782,10 @@
 
   function renderTeamCloudView(host) {
     const team = state.activeTeamDetail;
+    if (!team && state.teamLoading) {
+      host.innerHTML = renderSkeletonBlock("正在加载空间内容…");
+      return;
+    }
     if (!team) {
       host.innerHTML = `
         <div class="surface-card">
@@ -2732,13 +2833,18 @@
 
   const doLogout = async () => {
     await api.logout();
+    teamCache.clear();
+    teamReqSeq++;
+    ragReqSeq++;
     state.user = null;
     state.teams = [];
     state.activeTeamId = "";
     state.activeTeamDetail = null;
     state.activeTeamRagStatus = null;
+    state.teamLoading = false;
     state.ragQuery = "";
     state.ragResult = null;
+    state.ragLoading = false;
     state.patTokens = [];
     state.latestGeneratedToken = "";
     state.activeView = "cloud";
@@ -2797,17 +2903,36 @@
   };
 
   document.querySelectorAll(".sidebar [data-side-view]").forEach((row) => {
-    row.onclick = async () => {
-      state.activeView = row.dataset.sideView;
-      if (state.activeView === "mcp") await Promise.all([refreshPatTokens(), refreshMcpClients()]);
+    row.onclick = () => {
+      const nextView = row.dataset.sideView;
+      state.activeView = nextView;
       renderShell();
+      if (nextView === "mcp") {
+        const seq = ++mcpReqSeq;
+        state.mcpLoading = true;
+        Promise.all([refreshPatTokens(), refreshMcpClients()]).finally(() => {
+          if (seq !== mcpReqSeq) return;
+          state.mcpLoading = false;
+          if (state.activeView === "mcp" && state.user) renderMainContent();
+        });
+      }
     };
   });
 
-  $("btnRefreshAll").onclick = async () => {
-    await Promise.all([refreshActiveTeam(), refreshPatTokens(), refreshLocalSkills(), refreshMcpClients()]);
-    renderShell();
-    showToast("已刷新");
+  $("btnRefreshAll").onclick = () => {
+    if (state.refreshingAll) return;
+    state.refreshingAll = true;
+    const btn = $("btnRefreshAll");
+    btn?.classList.add("is-spinning");
+    Promise.all([refreshActiveTeam(), refreshPatTokens(), refreshLocalSkills(), refreshMcpClients()])
+      .then(() => {
+        if (state.user) renderShell();
+        showToast("已刷新");
+      })
+      .finally(() => {
+        state.refreshingAll = false;
+        btn?.classList.remove("is-spinning");
+      });
   };
 
   $("btnSideAddTeam").onclick = openCreateOrJoinTeamModal;
