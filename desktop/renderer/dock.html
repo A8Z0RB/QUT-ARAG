@@ -105,7 +105,7 @@
         </div>
 
         <div class="side-footer">
-          <div style="min-width:0;">
+          <div id="btnAccountSettings" class="side-user-btn" role="button" tabindex="0" title="账号设置、修改姓名与密码">
             <div id="sideUserName" class="nav-row-title" style="font-weight:500;">—</div>
             <div id="sideUserRoleLine" class="side-role-line">
               <span id="sideUserRole" class="micro">学生</span>
@@ -118,6 +118,7 @@
 
       <!-- Main Right Pane -->
       <main class="main-pane">
+        <div id="uploadStrip" class="upload-strip" style="display:none;" role="status"></div>
         <div id="mainContent" class="pane-scroll"></div>
       </main>
     </div>
@@ -135,6 +136,7 @@
     </div>
   </div>
 
+  <div id="ctxMenu" class="ctx-menu" role="menu" aria-hidden="true"></div>
   <div id="toast" role="status" class="toast"></div>
   <script src="./dock.js"></script>
 </body>

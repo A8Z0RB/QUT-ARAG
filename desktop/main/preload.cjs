@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld("teamDock", {
   register: (payload) => ipcRenderer.invoke("auth:register", payload),
   login: (payload) => ipcRenderer.invoke("auth:login", payload),
   changePassword: (payload) => ipcRenderer.invoke("auth:change-password", payload),
+  updateProfile: (payload) => ipcRenderer.invoke("auth:update-profile", payload),
   logout: () => ipcRenderer.invoke("auth:logout"),
   me: () => ipcRenderer.invoke("auth:me"),
   listTokens: () => ipcRenderer.invoke("auth:tokens-list"),

@@ -291,6 +291,21 @@ export function createSpaceService({
     saveStore();
   }
 
+  function syncUserDisplayName(uid, displayName) {
+    const id = String(uid || "");
+    const clean = String(displayName || "").trim().slice(0, 40);
+    if (!id || !clean) return;
+    const u = normalizeUserProfile(store.users[id], id, clean);
+    u.displayName = clean;
+    u.updatedAt = Date.now();
+    store.users[id] = u;
+    for (const t of Object.values(store.teams || {})) {
+      const m = getMember(t, id);
+      if (m) m.displayName = clean;
+    }
+    saveStore();
+  }
+
   function buildUserWithRole(uid, fallbackName = "") {
     const id = String(uid || "");
     const user = normalizeUserProfile(store.users[id], id, fallbackName);
@@ -1134,10 +1149,69 @@ export function createSpaceService({
     }
 
     // Write guard for mutating endpoints
-    const readOnlyPosts = new Set(["files/presign-download", "archive", "clone"]);
-    if (method !== "GET" && !readOnlyPosts.has(rest)) {
+    const readOnlyPosts = new Set(["files/presign-download", "archive", "clone", "leave"]);
+    if (method !== "GET" && !readOnlyPosts.has(rest) && !(method === "DELETE" && !rest)) {
       const wr = canWriteTeam(team, member, actor.uid);
       if (!wr.ok) return fail(res, 403, wr.code || "FORBIDDEN", wr.error), true;
+    }
+
+    // DELETE /api/spaces/:id (owner or system admin permanently deletes a non-standard space)
+    if (method === "DELETE" && !rest) {
+      if (team.isStandardLibrary) return fail(res, 400, "STANDARD_NO_DELETE", "公共标准库不可删除"), true;
+      if (member.role !== "owner" && !sysAdmin) {
+        return fail(res, 403, "OWNER_REQUIRED", "仅空间创建者或系统管理员可删除该空间"), true;
+      }
+      delete store.teams[team.id];
+      saveStore();
+      return ok(res, { deleted: true, id: team.id }), true;
+    }
+
+    // POST /api/spaces/:id/leave (non-owner leaves a course/personal space)
+    if (method === "POST" && rest === "leave") {
+      if (team.isStandardLibrary) return fail(res, 400, "STANDARD_NO_LEAVE", "全校公共标准库不可退出"), true;
+      if (member.role === "owner") {
+        return fail(res, 400, "OWNER_CANNOT_LEAVE", "空间创建者不能直接退出，可选择归档或删除空间"), true;
+      }
+      team.members = (team.members || []).filter((m) => String(m.uid) !== String(actor.uid));
+      team.updatedAt = Date.now();
+      saveStore();
+      return ok(res, { left: true, id: team.id }), true;
+    }
+
+    // POST /api/spaces/:id/members/:uid/role (space admin promotes/demotes member <-> admin)
+    const memRoleMatch = rest.match(/^members\/([^/]+)\/role$/);
+    if (method === "POST" && memRoleMatch) {
+      if (team.isStandardLibrary) return fail(res, 400, "STANDARD_USE_GLOBAL_ROLES", "公共标准库权限请通过「角色权限」管理"), true;
+      if (!isAdmin) return fail(res, 403, "ADMIN_REQUIRED", "仅空间负责人或管理员可调整成员权限"), true;
+      const targetUid = decodeURIComponent(memRoleMatch[1]);
+      const target = getMember(team, targetUid);
+      if (!target) return fail(res, 404, "MEMBER_NOT_FOUND", "该用户不是空间成员"), true;
+      if (target.role === "owner") return fail(res, 403, "OWNER_PROTECTED", "不能修改空间创建者的角色"), true;
+      const body = await readJsonBody(req).catch(() => ({}));
+      const nextRole = String(body.role || "").trim().toLowerCase();
+      if (nextRole !== "admin" && nextRole !== "member") {
+        return fail(res, 400, "INVALID_ROLE", "成员角色仅支持 admin（管理/助教）或 member（成员）"), true;
+      }
+      target.role = nextRole;
+      team.updatedAt = Date.now();
+      saveStore();
+      return ok(res, { members: enrichTeamMembers(team) }), true;
+    }
+
+    // DELETE /api/spaces/:id/members/:uid (space admin removes member)
+    const memDelMatch = rest.match(/^members\/([^/]+)$/);
+    if (method === "DELETE" && memDelMatch) {
+      if (team.isStandardLibrary) return fail(res, 400, "STANDARD_NO_REMOVE", "公共标准库不支持移除全校成员"), true;
+      if (!isAdmin) return fail(res, 403, "ADMIN_REQUIRED", "仅空间负责人或管理员可移除成员"), true;
+      const targetUid = decodeURIComponent(memDelMatch[1]);
+      const target = getMember(team, targetUid);
+      if (!target) return fail(res, 404, "MEMBER_NOT_FOUND", "该用户不是空间成员"), true;
+      if (target.role === "owner") return fail(res, 403, "OWNER_PROTECTED", "不能移除空间创建者"), true;
+      if (String(targetUid) === String(actor.uid)) return fail(res, 400, "SELF_REMOVE", "请使用「退出空间」离开"), true;
+      team.members = (team.members || []).filter((m) => String(m.uid) !== targetUid);
+      team.updatedAt = Date.now();
+      saveStore();
+      return ok(res, { removed: true, members: enrichTeamMembers(team) }), true;
     }
 
     if (method === "GET" && !rest) {
@@ -1481,6 +1555,7 @@ export function createSpaceService({
     handleRequest,
     resolveActor,
     registerUserProfile,
+    syncUserDisplayName,
     getUserRole,
     isPlatformAdmin,
     isTeacherOrAdmin,

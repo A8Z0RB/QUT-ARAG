@@ -493,6 +493,15 @@ function registerIpc() {
     return { ok: true };
   });
 
+  ipcMain.handle("auth:update-profile", async (_ev, payload) => {
+    const data = await apiRequest("/api/auth/profile", { method: "POST", body: payload });
+    if (data?.user?.displayName) {
+      appState.user = { ...(appState.user || {}), displayName: data.user.displayName };
+      saveAppState();
+    }
+    return data;
+  });
+
   ipcMain.handle("auth:logout", () => {
     appState.token = "";
     appState.user = null;

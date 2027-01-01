@@ -238,6 +238,17 @@ export function createAuthService({
     return { ok: true, token: signSessionToken(rec) };
   }
 
+  function updateDisplayName(uid, displayName) {
+    const rec = db.byUid[String(uid || "")];
+    if (!rec) return { ok: false, status: 404, code: "USER_NOT_FOUND", error: "账号不存在" };
+    const clean = String(displayName || "").trim().slice(0, 40);
+    if (!clean) return { ok: false, status: 400, code: "MISSING_NAME", error: "显示名称不能为空" };
+    rec.displayName = clean;
+    rec.updatedAt = Date.now();
+    saveUsers();
+    return { ok: true, user: { uid: rec.uid, username: rec.username, displayName: rec.displayName } };
+  }
+
   function listAuthAccounts() {
     return Object.values(db.byUid).map((u) => ({
       uid: String(u.uid),
@@ -259,6 +270,7 @@ export function createAuthService({
     register,
     login,
     changePassword,
+    updateDisplayName,
     ensureAccount,
     resolveSessionFromReq,
     verifySessionToken,

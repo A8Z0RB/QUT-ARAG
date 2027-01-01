@@ -195,7 +195,41 @@ test("QUT-ARAG standalone server: auth, 3-role RBAC, course spaces, and 3-tier M
     assert.ok(layers.has("course_space"));
     assert.equal(payload.activeOverrides.length, 1);
 
-    // 5. Password change invalidates old session token
+    // 5. Profile display name update, course member promote/remove, leave & delete space
+    const profRes = await srv.req("POST", "/api/auth/profile", {
+      token: stuToken,
+      body: { displayName: "王建国" },
+    });
+    assert.equal(profRes.status, 200);
+    assert.equal(profRes.json.data.user.displayName, "王建国");
+
+    // Teacher promotes student to course admin (TA), then removes them
+    const stuUid = regStu.json.data.user.uid;
+    const promTa = await srv.req("POST", `/api/spaces/${courseId}/members/${stuUid}/role`, {
+      token: teacherToken,
+      body: { role: "admin" },
+    });
+    assert.equal(promTa.status, 200);
+    assert.equal(promTa.json.data.members.find((m) => m.uid === stuUid)?.role, "admin");
+
+    const rmMem = await srv.req("DELETE", `/api/spaces/${courseId}/members/${stuUid}`, {
+      token: teacherToken,
+    });
+    assert.equal(rmMem.status, 200);
+    assert.equal(rmMem.json.data.members.some((m) => m.uid === stuUid), false);
+
+    // Re-join then leave cleanly
+    await srv.req("POST", "/api/spaces/join-by-code", { token: stuToken, body: { inviteCode: courseInvite } });
+    const leaveRes = await srv.req("POST", `/api/spaces/${courseId}/leave`, { token: stuToken, body: {} });
+    assert.equal(leaveRes.status, 200);
+
+    // Student deletes own personal space (cannot delete Public Standard Library)
+    const delStd = await srv.req("DELETE", `/api/spaces/${stdSpace.id}`, { token: adminToken });
+    assert.equal(delStd.status, 400);
+    const delPersonal = await srv.req("DELETE", `/api/spaces/${personalId}`, { token: stuToken });
+    assert.equal(delPersonal.status, 200);
+
+    // 6. Password change invalidates old session token
     const chg = await srv.req("POST", "/api/auth/change-password", {
       token: stuToken,
       body: { oldPassword: "password123", newPassword: "newpassword456" },

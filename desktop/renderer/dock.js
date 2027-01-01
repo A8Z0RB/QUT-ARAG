@@ -142,7 +142,7 @@
       const trimmed = line.trim();
       if (!trimmed) { i++; continue; }
 
-      // Fenced code block
+      // Fenced code block (with one-click copy button)
       if (/^```/.test(trimmed)) {
         const codeLines = [];
         i++;
@@ -151,7 +151,7 @@
           i++;
         }
         if (i < lines.length) i++;
-        out.push(`<pre class="md-pre"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+        out.push(`<div class="md-pre-wrap"><button type="button" class="md-copy-btn" data-copy-code>复制</button><pre class="md-pre"><code>${esc(codeLines.join("\n"))}</code></pre></div>`);
         continue;
       }
 
@@ -371,18 +371,151 @@
     showToast._t = setTimeout(() => el.classList.remove("show"), 2600);
   }
 
-  // ---- Modal Helpers (Zero native confirm/prompt) ----
-  function openModal({ title, bodyHtml, footHtml = "", wide = false, onMount }) {
+  // ---- Scroll Memory & Upload Progress Helpers ----
+  const scrollMemory = new Map();
+  let lastSelectedAssetId = "";
+  let modalDirtyGuard = false;
+  let modalIsDirty = false;
+  let modalEnterHandler = null;
+
+  function getScrollKey() {
+    return `${state.activeTeamId}:${state.activeLibraryTab}:${state.currentFolder}`;
+  }
+
+  function saveCloudScroll() {
+    const scroller = $("mainContent");
+    if (scroller && state.activeView === "cloud") {
+      scrollMemory.set(getScrollKey(), scroller.scrollTop);
+    }
+  }
+
+  function restoreCloudScroll() {
+    const scroller = $("mainContent");
+    if (!scroller || state.activeView !== "cloud") return;
+    const saved = scrollMemory.get(getScrollKey());
+    if (typeof saved === "number" && saved > 0) {
+      requestAnimationFrame(() => {
+        scroller.scrollTop = saved;
+      });
+    }
+  }
+
+  function setUploadProgress(text = "") {
+    const strip = $("uploadStrip");
+    if (!strip) return;
+    if (!text) {
+      strip.style.display = "none";
+      strip.innerHTML = "";
+      return;
+    }
+    strip.style.display = "flex";
+    strip.innerHTML = `<span>${esc(text)}</span>`;
+  }
+
+  // ---- Native-Grade Context Menu Engine ----
+  function closeContextMenu() {
+    const m = $("ctxMenu");
+    if (!m) return;
+    m.classList.remove("open");
+    m.setAttribute("aria-hidden", "true");
+    m.innerHTML = "";
+  }
+
+  function openContextMenu(clientX, clientY, items = []) {
+    const m = $("ctxMenu");
+    if (!m) return;
+    const filtered = [];
+    for (const it of items) {
+      if (!it) continue;
+      if (it.sep) {
+        if (filtered.length && !filtered[filtered.length - 1].sep) filtered.push(it);
+      } else {
+        filtered.push(it);
+      }
+    }
+    while (filtered.length && filtered[filtered.length - 1].sep) filtered.pop();
+    if (!filtered.length) return closeContextMenu();
+
+    m.innerHTML = filtered
+      .map((it, idx) =>
+        it.sep
+          ? `<div class="ctx-sep"></div>`
+          : `<button type="button" class="ctx-item ${it.danger ? "danger" : ""}" role="menuitem" data-ctx-idx="${idx}">
+              <span>${esc(it.label)}</span>
+              ${it.key ? `<span class="ctx-item-key">${esc(it.key)}</span>` : ""}
+            </button>`
+      )
+      .join("");
+    m.classList.add("open");
+    m.setAttribute("aria-hidden", "false");
+    const rect = m.getBoundingClientRect();
+    const pad = 8;
+    const left = Math.max(pad, Math.min(clientX, window.innerWidth - rect.width - pad));
+    const top = Math.max(pad, Math.min(clientY, window.innerHeight - rect.height - pad));
+    m.style.left = `${left}px`;
+    m.style.top = `${top}px`;
+
+    m.querySelectorAll("[data-ctx-idx]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const item = filtered[Number(btn.dataset.ctxIdx)];
+        closeContextMenu();
+        if (item && typeof item.action === "function") item.action();
+      };
+    });
+  }
+
+  // ---- Modal Helpers (Zero native confirm/prompt, with dirty guard) ----
+  function openModal({ title, bodyHtml, footHtml = "", wide = false, guardDirty = false, onMount }) {
+    closeContextMenu();
+    modalDirtyGuard = Boolean(guardDirty);
+    modalIsDirty = false;
+    modalEnterHandler = null;
     $("modalTitle").textContent = title || "";
     $("modalBody").innerHTML = bodyHtml || "";
     $("modalFoot").innerHTML = footHtml || "";
     $("modalPanel").classList.toggle("wide", Boolean(wide));
     $("modalMask").classList.add("open");
+    if (guardDirty) {
+      const markDirty = () => { modalIsDirty = true; };
+      $("modalBody").querySelectorAll("input, textarea, select").forEach((el) => {
+        el.addEventListener("input", markDirty);
+        el.addEventListener("change", markDirty);
+      });
+    }
     if (typeof onMount === "function") onMount($("modalBody"), $("modalFoot"));
   }
 
   function closeModal() {
+    modalDirtyGuard = false;
+    modalIsDirty = false;
+    modalEnterHandler = null;
     $("modalMask").classList.remove("open");
+  }
+
+  function attemptCloseModal() {
+    if (!$("modalMask").classList.contains("open")) return;
+    if (modalDirtyGuard && modalIsDirty) {
+      // Save current editor snapshot? Show lightweight confirmation toast or ask once
+      const body = $("modalBody");
+      if (body.querySelector("#dirtyDiscardBanner")) return;
+      const banner = document.createElement("div");
+      banner.id = "dirtyDiscardBanner";
+      banner.className = "batch-bar";
+      banner.style.marginBottom = "12px";
+      banner.innerHTML = `
+        <span class="micro" style="color:var(--cc-warn);">有未保存的编辑内容，确定放弃并关闭吗？</span>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn ghost sm" id="btnKeepEditing">继续编辑</button>
+          <button type="button" class="btn danger sm" id="btnDiscardModal">放弃关闭</button>
+        </div>
+      `;
+      body.prepend(banner);
+      banner.querySelector("#btnKeepEditing").onclick = () => banner.remove();
+      banner.querySelector("#btnDiscardModal").onclick = () => closeModal();
+      return;
+    }
+    closeModal();
   }
 
   function askConfirm({ title, message, confirmLabel = "确认", danger = false }) {
@@ -395,8 +528,17 @@
           <button type="button" class="btn ${danger ? "danger" : "primary"}" id="mOk">${esc(confirmLabel)}</button>
         `,
         onMount: (_b, foot) => {
-          foot.querySelector("#mCancel").onclick = () => { closeModal(); resolve(false); };
-          foot.querySelector("#mOk").onclick = () => { closeModal(); resolve(true); };
+          const okBtn = foot.querySelector("#mOk");
+          const cancelBtn = foot.querySelector("#mCancel");
+          const doCancel = () => { closeModal(); resolve(false); };
+          const doOk = () => { closeModal(); resolve(true); };
+          cancelBtn.onclick = doCancel;
+          okBtn.onclick = doOk;
+          modalEnterHandler = () => {
+            if (document.activeElement === cancelBtn) doCancel();
+            else doOk();
+          };
+          setTimeout(() => okBtn?.focus(), 20);
         },
       });
     });
@@ -734,7 +876,7 @@
           state.mapData = mapCache.get(nextId)?.data || null;
           resetFolderSelectionState();
           api.setActiveTeam(nextId).catch(() => {});
-          if (state.activeView === "asset_detail" || state.activeView === "members") {
+          if (state.activeView !== "cloud") {
             state.activeView = "cloud";
           }
           // Instant UI switch using SWR cache or skeleton shimmer
@@ -842,12 +984,13 @@
   const ICON_LINK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`;
   const ICON_CLIP = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
 
-  async function ingestPreparedItemsToCloud({ team, items, baseFolder = "" }) {
+  async function ingestPreparedItemsToCloud({ team, items, baseFolder = "", onProgress = null }) {
     if (!items || !items.length) return { okCount: 0, lastErr: null };
     let okCount = 0;
     let lastErr = null;
     for (let i = 0; i < items.length; i++) {
       const p = items[i];
+      if (typeof onProgress === "function") onProgress(i + 1, items.length, p.fileName || p.title || "");
       const resolvedKind = p.isSkillFile ? "skill" : !p.text && p.fileMeta ? "file" : "doc";
       const targetFolder = resolvedKind === "skill" ? "" : joinFolderPath(baseFolder, p.relFolder || "");
       if (resolvedKind === "file" && !p.fileMeta) {
@@ -873,6 +1016,93 @@
       }
     }
     return { okCount, lastErr };
+  }
+
+  async function moveAssetsToFolder(team, assetIds, targetFolder) {
+    const ids = [...new Set((assetIds || []).map(String).filter(Boolean))];
+    if (!ids.length) return;
+    const cleanTarget = normalizeFolderPath(targetFolder);
+    try {
+      if (ids.length === 1) {
+        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${ids[0]}`, "PATCH", { folder: cleanTarget });
+      } else {
+        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/batch`, "POST", {
+          action: "move",
+          assetIds: ids,
+          folder: cleanTarget,
+        });
+      }
+      state.selectMode = false;
+      state.selectedAssetIds = [];
+      await refreshActiveTeam();
+      renderShell();
+      showToast(ids.length > 1 ? `已将 ${ids.length} 个文件移至「${cleanTarget || "根目录"}」` : `已移动到「${cleanTarget || "根目录"}」`);
+    } catch (err) {
+      showToast(err);
+    }
+  }
+
+  function openRenameAssetModal(team, asset) {
+    if (!team || !asset) return;
+    openModal({
+      title: "重命名文件",
+      bodyHtml: `
+        <div class="field">
+          <label class="field-label" for="raName">新标题</label>
+          <input id="raName" type="text" value="${esc(asset.title)}" />
+        </div>
+      `,
+      footHtml: `
+        <button type="button" class="btn ghost" id="raCancel">取消</button>
+        <button type="button" class="btn primary" id="raSave">保存</button>
+      `,
+      onMount: (body, foot) => {
+        const inp = body.querySelector("#raName");
+        setTimeout(() => { inp?.focus(); inp?.select(); }, 30);
+        foot.querySelector("#raCancel").onclick = closeModal;
+        const submit = async () => {
+          const nextTitle = inp.value.trim();
+          if (!nextTitle) return showToast("请输入文件标题");
+          if (nextTitle === asset.title) return closeModal();
+          try {
+            await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${asset.id}`, "PATCH", { title: nextTitle });
+            closeModal();
+            await refreshActiveTeam();
+            renderShell();
+            showToast("已重命名");
+          } catch (err) {
+            showToast(err);
+          }
+        };
+        foot.querySelector("#raSave").onclick = submit;
+        inp.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") submit();
+        });
+      },
+    });
+  }
+
+  async function deleteSingleAsset(team, asset) {
+    if (!team || !asset) return;
+    const ok = await askConfirm({
+      title: `删除「${asset.title}」`,
+      message: "删除后将立即从空间知识库和云端 RAG 检索索引中移除。",
+      confirmLabel: "确认删除",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${asset.id}`, "DELETE");
+      state.selectedAssetIds = state.selectedAssetIds.filter((x) => x !== asset.id);
+      if (state.activeView === "asset_detail" && state.activeAssetId === asset.id) {
+        state.activeView = "cloud";
+      }
+      await refreshActiveTeam();
+      renderShell();
+      showToast("已删除");
+    } catch (err) {
+      showToast(err);
+    }
   }
 
   function renderTeamCloudView(host) {
@@ -1123,8 +1353,9 @@
               const iconSvg = a.kind === "link" ? ICON_LINK : a.fileMeta?.objectKey ? ICON_CLIP : ICON_DOC;
               const subText = a.description || (a.fileMeta?.fileName && a.fileMeta.fileName !== a.title ? a.fileMeta.fileName : "");
               const isChecked = selectedSet.has(a.id);
-              return `<div class="list-row ${isChecked ? "selected" : ""}" data-open-asset="${esc(a.id)}">
-                ${canWrite && state.selectMode ? `<input type="checkbox" class="row-check" data-check-asset="${esc(a.id)}" ${isChecked ? "checked" : ""} aria-label="选择 ${esc(a.title)}" />` : ""}
+              const canDelRow = canWrite && (isAdmin || String(a.authorUid || "") === String(state.user?.uid || ""));
+              return `<div class="list-row ${isChecked ? "selected" : ""}" data-open-asset="${esc(a.id)}" ${canWrite ? `draggable="true"` : ""}>
+                ${canWrite && (state.selectMode || state.selectedAssetIds.length > 0) ? `<input type="checkbox" class="row-check" data-check-asset="${esc(a.id)}" ${isChecked ? "checked" : ""} aria-label="选择 ${esc(a.title)}" />` : ""}
                 <div class="row-main">
                   <div class="row-title">
                     <span class="item-icon" aria-hidden="true">${iconSvg}</span>
@@ -1135,7 +1366,15 @@
                 <div class="row-right">
                   ${a.isChecklist ? `<span class="badge mist" title="AI 交付前自动调用该自检清单核查">自检表</span>` : ""}
                   <span class="micro tabular">v${a.version || 1}<span class="hide-drawer">${chunkMeta}${fileSize}</span></span>
-                  ${canWrite && !state.selectMode ? `<button type="button" class="btn ghost sm hide-drawer" data-move-asset="${esc(a.id)}">移动</button>` : ""}
+                  ${
+                    canWrite && !state.selectMode
+                      ? `<span class="row-hover-actions hide-drawer">
+                          <button type="button" class="btn ghost sm" data-rename-asset="${esc(a.id)}">重命名</button>
+                          <button type="button" class="btn ghost sm" data-move-asset="${esc(a.id)}">移动</button>
+                          ${canDelRow ? `<button type="button" class="btn ghost sm" style="color:var(--cc-err);" data-del-asset="${esc(a.id)}">删除</button>` : ""}
+                        </span>`
+                      : ""
+                  }
                   ${!state.selectMode && a.fileMeta?.objectKey ? `<button type="button" class="btn sm" data-quick-dl="${esc(a.id)}" title="从团队自有存储下载原件">下载</button>` : ""}
                 </div>
               </div>`;
@@ -1203,7 +1442,8 @@
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           </span>
           <span class="search-mode">${ragStatus ? ragModeTag : "RAG"}</span>
-          <input id="ragQueryInput" class="rag-input" type="text" aria-label="检索云端知识库" value="${esc(state.ragQuery)}" />
+          <input id="ragQueryInput" class="rag-input" type="text" aria-label="检索云端知识库 (Ctrl+K)" title="按 Ctrl+K 快速聚焦检索" value="${esc(state.ragQuery)}" />
+          ${state.ragQuery ? `<button type="button" id="btnRagClearX" class="rag-clear-x" title="清空检索 (Esc)" aria-label="清空检索">✕</button>` : ""}
         </div>
         ${isFilesTab && state.currentFolder ? `<button type="button" id="btnToggleRagScope" class="scope-pill ${state.ragScopeCurrentFolder ? "active" : ""}" title="切换检索范围：全部目录 或 仅当前目录">${state.ragScopeCurrentFolder ? "当前目录" : "全部目录"}</button>` : ""}
         <button type="button" id="btnRunRag" class="btn sm">${state.ragLoading ? "检索中…" : "检索"}</button>
@@ -1234,7 +1474,7 @@
         showingRag
           ? renderRagResultsHtml()
           : isFilesTab
-          ? `${renderBreadcrumbsHtml()}${canWrite && state.selectMode ? renderBatchBarHtml() : ""}${renderFilesListHtml()}`
+          ? `${renderBreadcrumbsHtml()}${canWrite && (state.selectMode || state.selectedAssetIds.length > 0) ? renderBatchBarHtml() : ""}${renderFilesListHtml()}`
           : isMapTab
           ? renderVectorMapHtml()
           : renderSkillsListHtml()
@@ -1245,6 +1485,12 @@
     $("btnRunRag").onclick = () => runRagSearch(ragInput.value);
     ragInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") runRagSearch(ragInput.value);
+    });
+    $("btnRagClearX")?.addEventListener("click", () => {
+      state.ragQuery = "";
+      state.ragResult = null;
+      renderMainContent();
+      $("ragQueryInput")?.focus();
     });
     $("btnToggleRagScope")?.addEventListener("click", () => {
       state.ragScopeCurrentFolder = !state.ragScopeCurrentFolder;
@@ -1364,7 +1610,31 @@
       renderMainContent();
     });
 
-    // Breadcrumbs & Folder navigation
+    // Breadcrumbs & Folder navigation (+ internal drag-move drop targets!)
+    const wireInternalDropTarget = (el, targetFolder) => {
+      if (!canWrite || !isFilesTab) return;
+      el.addEventListener("dragover", (ev) => {
+        if (!ev.dataTransfer?.types?.includes("application/x-qut-arag-assets")) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        el.classList.add("drop-folder-target");
+      });
+      el.addEventListener("dragleave", (ev) => {
+        if (!el.contains(ev.relatedTarget)) el.classList.remove("drop-folder-target");
+      });
+      el.addEventListener("drop", async (ev) => {
+        const raw = ev.dataTransfer?.getData("application/x-qut-arag-assets");
+        if (!raw) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        el.classList.remove("drop-folder-target");
+        try {
+          const ids = JSON.parse(raw);
+          if (Array.isArray(ids) && ids.length) await moveAssetsToFolder(team, ids, targetFolder);
+        } catch {}
+      });
+    };
+
     host.querySelectorAll("[data-crumb]").forEach((btn) => {
       btn.onclick = () => {
         state.currentFolder = btn.dataset.crumb;
@@ -1373,6 +1643,7 @@
         if (!state.currentFolder) state.ragScopeCurrentFolder = false;
         renderMainContent();
       };
+      if (!btn.disabled) wireInternalDropTarget(btn, btn.dataset.crumb);
     });
 
     host.querySelectorAll("[data-open-folder]").forEach((row) => {
@@ -1382,6 +1653,7 @@
         state.selectedAssetIds = [];
         renderMainContent();
       };
+      wireInternalDropTarget(row, row.dataset.openFolder);
     });
 
     host.querySelectorAll("[data-rename-folder]").forEach((btn) => {
@@ -1456,10 +1728,11 @@
       }
     });
 
-    // Direct drag-and-drop onto file list (supports single/multi files and whole folders!)
+    // Direct drag-and-drop onto file list (supports external OS files/folders; ignores internal asset moves)
     const dropTarget = $("fileDropTarget");
     if (dropTarget && isFilesTab && canWrite) {
       dropTarget.addEventListener("dragover", (ev) => {
+        if (ev.dataTransfer?.types?.includes("application/x-qut-arag-assets")) return;
         ev.preventDefault();
         dropTarget.classList.add("drop-active");
       });
@@ -1467,17 +1740,27 @@
         if (!dropTarget.contains(ev.relatedTarget)) dropTarget.classList.remove("drop-active");
       });
       dropTarget.addEventListener("drop", async (ev) => {
+        if (ev.dataTransfer?.types?.includes("application/x-qut-arag-assets")) return;
         ev.preventDefault();
         dropTarget.classList.remove("drop-active");
         const dropped = [...(ev.dataTransfer?.files || [])]
           .map((f) => api.getPathForFile(f))
           .filter(Boolean);
         if (!dropped.length) return showToast("未读取到有效本地路径");
-        showToast(`正在上传到「${state.currentFolder || "根目录"}」…`);
+        setUploadProgress(`正在读取并解析本地文件（目标：${state.currentFolder || "根目录"}）…`);
         try {
           const items = await api.prepareFilePaths({ filePaths: dropped, teamId: team.id, hasStorage });
-          if (!items.length) return showToast("未发现可上传的文件");
-          const { okCount, lastErr } = await ingestPreparedItemsToCloud({ team, items, baseFolder: state.currentFolder });
+          if (!items.length) {
+            setUploadProgress("");
+            return showToast("未发现可上传的文件");
+          }
+          const { okCount, lastErr } = await ingestPreparedItemsToCloud({
+            team,
+            items,
+            baseFolder: state.currentFolder,
+            onProgress: (idx, total, name) => setUploadProgress(`正在标准化并入库 ${idx}/${total}：${name}…`),
+          });
+          setUploadProgress("");
           if (okCount > 0) {
             await refreshActiveTeam();
             renderShell();
@@ -1486,10 +1769,27 @@
             showToast(lastErr);
           }
         } catch (err) {
+          setUploadProgress("");
           showToast(err);
         }
       });
     }
+
+    host.querySelectorAll("[data-rename-asset]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const asset = (team.assets || []).find((x) => x.id === btn.dataset.renameAsset);
+        if (asset) openRenameAssetModal(team, asset);
+      };
+    });
+
+    host.querySelectorAll("[data-del-asset]").forEach((btn) => {
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const asset = (team.assets || []).find((x) => x.id === btn.dataset.delAsset);
+        if (asset) await deleteSingleAsset(team, asset);
+      };
+    });
 
     host.querySelectorAll("[data-move-asset]").forEach((btn) => {
       btn.onclick = (ev) => {
@@ -1529,17 +1829,41 @@
     });
 
     host.querySelectorAll("[data-open-asset]").forEach((row) => {
-      row.onclick = async () => {
+      if (canWrite && isFilesTab && !showingRag && row.draggable) {
+        row.addEventListener("dragstart", (ev) => {
+          const id = row.dataset.openAsset;
+          const ids = state.selectedAssetIds.includes(id) && state.selectedAssetIds.length > 1 ? state.selectedAssetIds : [id];
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("application/x-qut-arag-assets", JSON.stringify(ids));
+        });
+      }
+      row.onclick = async (ev) => {
         const id = row.dataset.openAsset;
         const targetTeamId = row.dataset.openTeam || "";
-        if (state.selectMode && isFilesTab && !showingRag && canWrite) {
+        const inDirectFiles = isFilesTab && !showingRag && canWrite;
+        // Ctrl/Cmd toggle multi-select OR Shift contiguous range select (zero friction!)
+        if (inDirectFiles && (ev.ctrlKey || ev.metaKey || ev.shiftKey || state.selectMode)) {
           const set = new Set(state.selectedAssetIds);
-          if (set.has(id)) set.delete(id);
-          else set.add(id);
+          if (ev.shiftKey && lastSelectedAssetId) {
+            const idsOrder = directFiles.map((f) => f.id);
+            const a = idsOrder.indexOf(lastSelectedAssetId);
+            const b = idsOrder.indexOf(id);
+            if (a >= 0 && b >= 0) {
+              const [lo, hi] = a < b ? [a, b] : [b, a];
+              for (let k = lo; k <= hi; k++) set.add(idsOrder[k]);
+            } else {
+              set.add(id);
+            }
+          } else {
+            if (set.has(id)) set.delete(id);
+            else set.add(id);
+          }
+          lastSelectedAssetId = id;
           state.selectedAssetIds = [...set];
           renderMainContent();
           return;
         }
+        saveCloudScroll();
         if (targetTeamId && targetTeamId !== state.activeTeamId) {
           state.activeTeamId = targetTeamId;
           api.setActiveTeam(state.activeTeamId).catch(() => {});
@@ -1550,6 +1874,8 @@
         renderShell();
       };
     });
+
+    restoreCloudScroll();
   }
 
   async function handlePullSkill(asset) {
@@ -1652,6 +1978,16 @@
     `;
 
     $("btnBackCloud").onclick = () => { state.activeView = "cloud"; state.detailSourceMode = false; renderMainContent(); };
+    host.querySelectorAll("[data-copy-code]").forEach((btn) => {
+      btn.onclick = async () => {
+        const codeEl = btn.parentElement?.querySelector("code");
+        const txt = codeEl?.textContent || "";
+        await api.copyText(txt);
+        const orig = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(() => { if (btn.isConnected) btn.textContent = orig; }, 1400);
+      };
+    });
     $("btnToggleDetailSource")?.addEventListener("click", () => {
       state.detailSourceMode = !state.detailSourceMode;
       renderAssetDetailView(host);
@@ -2410,6 +2746,72 @@
     });
   }
 
+  function openAccountSettingsModal() {
+    if (!state.user) return;
+    openModal({
+      title: "账号与安全",
+      bodyHtml: `
+        <div class="field">
+          <label class="field-label" for="acName">显示姓名</label>
+          <div class="row-flex">
+            <input id="acName" type="text" value="${esc(state.user.displayName || "")}" />
+            <button type="button" id="acSaveName" class="btn sm">保存</button>
+          </div>
+        </div>
+        <hr style="border:0;border-top:1px solid var(--cc-line-1);margin:16px 0;" />
+        <div style="font-weight:500;font-size:13px;margin-bottom:10px;">修改登录密码</div>
+        <div class="field">
+          <label class="field-label" for="acOldPw">原密码</label>
+          <input id="acOldPw" type="password" autocomplete="current-password" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="acNewPw">新密码（至少 6 位）</label>
+          <input id="acNewPw" type="password" autocomplete="new-password" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="acNewPw2">确认新密码</label>
+          <input id="acNewPw2" type="password" autocomplete="new-password" />
+        </div>
+      `,
+      footHtml: `
+        <button type="button" class="btn ghost" id="acClose">关闭</button>
+        <button type="button" class="btn primary" id="acSavePw">更新密码</button>
+      `,
+      onMount: (body, foot) => {
+        foot.querySelector("#acClose").onclick = closeModal;
+        body.querySelector("#acSaveName").onclick = async () => {
+          const displayName = body.querySelector("#acName").value.trim();
+          if (!displayName) return showToast("请输入显示姓名");
+          try {
+            await api.updateProfile({ displayName });
+            await loadAllData();
+            showToast("显示姓名已更新");
+          } catch (err) {
+            showToast(err);
+          }
+        };
+        const submitPw = async () => {
+          const oldPassword = body.querySelector("#acOldPw").value;
+          const newPassword = body.querySelector("#acNewPw").value;
+          const newPassword2 = body.querySelector("#acNewPw2").value;
+          if (!oldPassword || !newPassword) return showToast("请填写原密码与新密码");
+          if (newPassword !== newPassword2) return showToast("两次输入的新密码不一致");
+          try {
+            await api.changePassword({ oldPassword, newPassword });
+            closeModal();
+            showToast("密码已更新");
+          } catch (err) {
+            showToast(err);
+          }
+        };
+        foot.querySelector("#acSavePw").onclick = submitPw;
+        body.querySelector("#acNewPw2").addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") submitPw();
+        });
+      },
+    });
+  }
+
   // ---- VIEW 5: Members, Space Settings & Standard Library Controls ----
   function renderMembersView(host) {
     const team = state.activeTeamDetail;
@@ -2418,6 +2820,7 @@
     const isOwner = team.role === "owner";
     const isPlatformAdmin = Boolean(state.user?.isPlatformAdmin);
     const isStandard = Boolean(team.isStandardLibrary);
+    const myUid = String(state.user?.uid || "");
     const members = team.members || [];
 
     host.innerHTML = `
@@ -2426,22 +2829,35 @@
           <button type="button" id="btnBackFromMem" class="btn ghost sm" style="padding:0 12px;">← 返回</button>
           <span class="page-title">${isStandard ? "标准库管理" : "成员与空间设置"}</span>
         </div>
-        ${isAdmin && !isStandard && team.inviteCode ? `<button type="button" id="btnCopyInvite" class="btn primary sm">复制邀请码 ${esc(team.inviteCode)}</button>` : ""}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${!isStandard && !isOwner ? `<button type="button" id="btnLeaveTeam" class="btn ghost sm" style="color:var(--cc-err);">退出空间</button>` : ""}
+          ${isAdmin && !isStandard && team.inviteCode ? `<button type="button" id="btnCopyInvite" class="btn primary sm">复制邀请码 ${esc(team.inviteCode)}</button>` : ""}
+        </div>
       </div>
 
       <div class="list-box" style="margin-bottom:16px;">
         ${members
-          .map(
-            (m) => `<div class="list-row">
+          .map((m) => {
+            const canManageMem = !isStandard && isAdmin && m.role !== "owner" && String(m.uid) !== myUid;
+            const roleText = m.role === "owner" ? "负责人" : m.role === "admin" ? (team.studioKind === "course" ? "助教/管理" : "管理") : team.studioKind === "course" ? "只读" : "成员";
+            return `<div class="list-row" style="cursor:default;">
               <div class="row-main">
                 <div class="row-title">${esc(m.displayName)}</div>
                 <div class="row-sub tabular">加入于 ${fmtDate(m.joinedAt)}</div>
               </div>
               <div class="row-right">
-                <span class="micro">${m.globalRoleLabel ? `${esc(m.globalRoleLabel)} · ` : ""}${m.role === "owner" ? "负责人" : m.role === "admin" ? "管理" : team.studioKind === "course" ? "只读" : "成员"}</span>
+                <span class="micro">${m.globalRoleLabel ? `${esc(m.globalRoleLabel)} · ` : ""}${roleText}</span>
+                ${
+                  canManageMem
+                    ? `<span class="row-hover-actions">
+                        <button type="button" class="btn ghost sm" data-mem-role="${esc(m.uid)}" data-next-role="${m.role === "admin" ? "member" : "admin"}">${m.role === "admin" ? "降成员" : "设管理"}</button>
+                        <button type="button" class="btn ghost sm" style="color:var(--cc-err);" data-mem-remove="${esc(m.uid)}" data-mem-name="${esc(m.displayName)}">移除</button>
+                      </span>`
+                    : ""
+                }
               </div>
-            </div>`
-          )
+            </div>`;
+          })
           .join("")}
       </div>
 
@@ -2451,7 +2867,7 @@
               <div class="row-flex" style="flex-wrap:wrap;">
                 <div>
                   <div style="font-weight:500;">空间管理</div>
-                  <div class="micro">${isStandard ? "当前为全员自动挂载的只读公共标准库" : team.archived ? "当前空间已结课归档为只读状态" : "重置邀请码、复用资料或结课归档"}</div>
+                  <div class="micro">${isStandard ? "当前为全员自动挂载的只读公共标准库" : team.archived ? "当前空间已结课归档为只读状态" : "重置邀请码、复用资料、结课归档或删除空间"}</div>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
                   ${isOwner || (isStandard && isAdmin) ? `<button type="button" id="btnRenameSpace" class="btn sm">重命名</button>` : ""}
@@ -2459,6 +2875,7 @@
                   ${isAdmin ? `<button type="button" id="btnCloneTeam" class="btn sm">克隆空间</button>` : ""}
                   ${isOwner && !isStandard ? `<button type="button" id="btnArchiveTeam" class="btn sm">${team.archived ? "解除归档" : "结课归档"}</button>` : ""}
                   ${isPlatformAdmin ? `<button type="button" id="btnToggleStandard" class="btn sm">${isStandard ? "取消标准库" : "设为标准库"}</button>` : ""}
+                  ${(isOwner || isPlatformAdmin) && !isStandard ? `<button type="button" id="btnDeleteTeam" class="btn danger sm">删除空间</button>` : ""}
                 </div>
               </div>
             </div>`
@@ -2467,6 +2884,75 @@
     `;
 
     $("btnBackFromMem").onclick = () => { state.activeView = "cloud"; renderMainContent(); };
+    $("btnLeaveTeam")?.addEventListener("click", async () => {
+      const ok = await askConfirm({
+        title: `退出「${team.name}」`,
+        message: "退出后将不再自动联查该空间文档，后续可凭邀请码重新加入。",
+        confirmLabel: "确认退出",
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        await api.apiCall(`/api/collab/teams/${team.id}/leave`, "POST", {});
+        state.activeTeamId = "";
+        state.activeView = "cloud";
+        await loadAllData();
+        showToast(`已退出「${team.name}」`);
+      } catch (err) {
+        showToast(err);
+      }
+    });
+    $("btnDeleteTeam")?.addEventListener("click", async () => {
+      const ok = await askConfirm({
+        title: `永久删除「${team.name}」`,
+        message: "删除后该空间及其云端条目和检索索引将不可恢复（不影响公共标准库）。",
+        confirmLabel: "确认删除",
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        await api.apiCall(`/api/collab/teams/${team.id}`, "DELETE");
+        state.activeTeamId = "";
+        state.activeView = "cloud";
+        await loadAllData();
+        showToast(`已删除空间「${team.name}」`);
+      } catch (err) {
+        showToast(err);
+      }
+    });
+    host.querySelectorAll("[data-mem-role]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api.apiCall(`/api/collab/teams/${team.id}/members/${encodeURIComponent(btn.dataset.memRole)}/role`, "POST", {
+            role: btn.dataset.nextRole,
+          });
+          await refreshActiveTeam();
+          renderMainContent();
+          showToast(btn.dataset.nextRole === "admin" ? "已设为空间管理员" : "已调整为普通成员");
+        } catch (err) {
+          showToast(err);
+        }
+      };
+    });
+    host.querySelectorAll("[data-mem-remove]").forEach((btn) => {
+      btn.onclick = async () => {
+        const ok = await askConfirm({
+          title: `移除成员「${btn.dataset.memName}」`,
+          message: "移除后该成员将失去本空间的访问权限。",
+          confirmLabel: "确认移除",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api.apiCall(`/api/collab/teams/${team.id}/members/${encodeURIComponent(btn.dataset.memRemove)}`, "DELETE");
+          await refreshActiveTeam();
+          renderMainContent();
+          showToast("已移除成员");
+        } catch (err) {
+          showToast(err);
+        }
+      };
+    });
     $("btnRenameSpace")?.addEventListener("click", () => {
       openModal({
         title: "重命名空间",
@@ -2815,6 +3301,7 @@
       openModal({
         title: `迭代 · ${existing.title}`,
         wide: true,
+        guardDirty: true,
         bodyHtml: `
           <div class="field">
             <div class="row-flex" style="margin-bottom:6px;">
@@ -2866,8 +3353,8 @@
               btn.textContent = "替换文件";
             }
           };
-          foot.querySelector("#aeCancel").onclick = closeModal;
-          foot.querySelector("#aeSave").onclick = async () => {
+          foot.querySelector("#aeCancel").onclick = attemptCloseModal;
+          const doIterateSave = async () => {
             const title = body.querySelector("#aeTitle").value.trim() || existing.title;
             const content = body.querySelector("#aeContent").value;
             const url = body.querySelector("#aeUrl")?.value.trim() || "";
@@ -2890,6 +3377,13 @@
               showToast(err);
             }
           };
+          foot.querySelector("#aeSave").onclick = doIterateSave;
+          body.addEventListener("keydown", (ev) => {
+            if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+              ev.preventDefault();
+              doIterateSave();
+            }
+          });
         },
       });
       return;
@@ -2903,7 +3397,17 @@
     const savePreparedFiles = async (items, statusEl) => {
       if (!items || !items.length) return;
       if (statusEl) statusEl.textContent = `正在入库 ${items.length} 个文件…`;
-      const { okCount, lastErr } = await ingestPreparedItemsToCloud({ team, items, baseFolder: state.currentFolder });
+      const { okCount, lastErr } = await ingestPreparedItemsToCloud({
+        team,
+        items,
+        baseFolder: state.currentFolder,
+        onProgress: (idx, total, name) => {
+          const msg = `正在标准化并入库 ${idx}/${total}：${name}…`;
+          if (statusEl) statusEl.textContent = msg;
+          setUploadProgress(msg);
+        },
+      });
+      setUploadProgress("");
       if (okCount > 0) {
         closeModal();
         await refreshActiveTeam();
@@ -3005,10 +3509,19 @@
       openModal({
         title: "上传到知识库",
         wide: uploadTab === "text",
+        guardDirty: uploadTab === "text",
         bodyHtml,
         footHtml,
         onMount: (body, foot) => {
-          foot.querySelector("#aeCancel").onclick = closeModal;
+          foot.querySelector("#aeCancel").onclick = attemptCloseModal;
+          if (uploadTab === "text") {
+            body.addEventListener("keydown", (ev) => {
+              if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+                ev.preventDefault();
+                foot.querySelector("#aeSave")?.click();
+              }
+            });
+          }
 
           body.querySelectorAll("[data-utab]").forEach((btn) => {
             btn.onclick = async () => {
@@ -3440,7 +3953,25 @@
   $("btnMaximize").onclick = () => api.dockControl("toggle-maximize");
   $("btnMinimize").onclick = () => api.dockControl("minimize");
   $("btnHideTray").onclick = () => api.dockControl("hide-tray");
-  $("modalClose").onclick = closeModal;
+  document.querySelector(".titlebar")?.addEventListener("dblclick", (ev) => {
+    if (ev.target.closest("button")) return;
+    api.dockControl("toggle-maximize");
+  });
+  $("modalClose").onclick = attemptCloseModal;
+  $("modalMask").addEventListener("mousedown", (ev) => {
+    if (ev.target === $("modalMask")) attemptCloseModal();
+  });
+
+  $("btnAccountSettings")?.addEventListener("click", (ev) => {
+    if (ev.target.closest("#btnRedeemTeacher")) return;
+    openAccountSettingsModal();
+  });
+  $("btnAccountSettings")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      openAccountSettingsModal();
+    }
+  });
 
   const doLogout = async () => {
     await api.logout();
@@ -3512,7 +4043,305 @@
     };
   });
 
-  $("btnRedeemTeacher")?.addEventListener("click", openRedeemTeacherModal);
+  $("btnRedeemTeacher")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    openRedeemTeacherModal();
+  });
+
+  // Login / Register inputs: Enter submits immediately
+  ["authUser", "authNick", "authPass", "authRegCode"].forEach((id) => {
+    $(id)?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        $("btnAuthSubmit")?.click();
+      }
+    });
+  });
+
+  // Global Context Menu (File, Folder, Whitespace, Sidebar Space, Selected Text)
+  document.addEventListener("click", closeContextMenu);
+  window.addEventListener("blur", closeContextMenu);
+  window.addEventListener("resize", closeContextMenu);
+
+  document.addEventListener("contextmenu", (ev) => {
+    if (!state.user) return;
+    const selText = String(window.getSelection?.()?.toString() || "").trim();
+    const inEditable = Boolean(ev.target.closest("input, textarea"));
+
+    // 1. Text selection or editable input
+    if (selText || inEditable) {
+      ev.preventDefault();
+      const items = [];
+      if (selText) {
+        items.push({ label: "复制", key: "Ctrl+C", action: () => api.copyText(selText).then(() => showToast("已复制")) });
+      }
+      if (inEditable) {
+        items.push({
+          label: "粘贴",
+          key: "Ctrl+V",
+          action: async () => {
+            try {
+              const t = await navigator.clipboard.readText();
+              document.execCommand("insertText", false, t);
+            } catch {}
+          },
+        });
+      }
+      openContextMenu(ev.clientX, ev.clientY, items);
+      return;
+    }
+
+    // 2. Sidebar Space right-click
+    const sideTeamEl = ev.target.closest("[data-side-team]");
+    if (sideTeamEl) {
+      ev.preventDefault();
+      const tid = sideTeamEl.dataset.sideTeam;
+      const summary = state.teams.find((t) => t.id === tid);
+      if (!summary) return;
+      const isStd = Boolean(summary.isStandardLibrary);
+      const isOwner = summary.role === "owner";
+      const isAdm = Boolean(summary.isAdmin || summary.role === "owner" || summary.role === "admin");
+      const openSpaceAnd = async (fn) => {
+        if (state.activeTeamId !== tid) {
+          state.activeTeamId = tid;
+          api.setActiveTeam(tid).catch(() => {});
+          await refreshActiveTeam(tid);
+        }
+        fn();
+      };
+      const items = [
+        { label: "打开空间", action: () => sideTeamEl.click() },
+        ...(isAdm || !isStd ? [{ label: isStd ? "标准库管理" : "成员与设置", action: () => openSpaceAnd(() => { state.activeView = "members"; renderShell(); }) }] : []),
+        { sep: true },
+        ...(!isStd && !isOwner
+          ? [{
+              label: "退出空间",
+              danger: true,
+              action: async () => {
+                const ok = await askConfirm({ title: `退出「${summary.name}」`, message: "退出后可凭邀请码重新加入。", confirmLabel: "确认退出", danger: true });
+                if (!ok) return;
+                await api.apiCall(`/api/collab/teams/${tid}/leave`, "POST", {});
+                if (state.activeTeamId === tid) state.activeTeamId = "";
+                await loadAllData();
+                showToast(`已退出「${summary.name}」`);
+              },
+            }]
+          : []),
+        ...(!isStd && (isOwner || getUserGlobalRole() === "admin")
+          ? [{
+              label: "删除空间",
+              danger: true,
+              action: async () => {
+                const ok = await askConfirm({ title: `永久删除「${summary.name}」`, message: "删除后空间内文档与索引将不可恢复。", confirmLabel: "确认删除", danger: true });
+                if (!ok) return;
+                await api.apiCall(`/api/collab/teams/${tid}`, "DELETE");
+                if (state.activeTeamId === tid) state.activeTeamId = "";
+                await loadAllData();
+                showToast(`已删除「${summary.name}」`);
+              },
+            }]
+          : []),
+      ];
+      openContextMenu(ev.clientX, ev.clientY, items);
+      return;
+    }
+
+    const team = state.activeTeamDetail;
+    if (!team || state.activeView !== "cloud") return;
+    const isAdmin = Boolean(team.isAdmin || (team.isStandardLibrary ? getUserGlobalRole() === "admin" : team.role === "owner" || team.role === "admin"));
+    const canWrite = Boolean(team.canWrite);
+
+    // 3. File row right-click
+    const assetRow = ev.target.closest("[data-open-asset]");
+    if (assetRow) {
+      ev.preventDefault();
+      const asset = (team.assets || []).find((a) => a.id === assetRow.dataset.openAsset);
+      if (!asset) return;
+      const isSkill = isSkillAsset(asset);
+      const canDel = canWrite && (isAdmin || String(asset.authorUid || "") === String(state.user?.uid || ""));
+      const items = [
+        { label: "打开", key: "Enter", action: () => { saveCloudScroll(); state.activeAssetId = asset.id; state.activeView = "asset_detail"; renderShell(); } },
+        ...(isSkill ? [{ label: "拉取到本机", action: () => handlePullSkill(asset) }] : []),
+        ...(canWrite ? [{ label: "迭代编辑", action: () => openAssetEditorModal({ team, existing: asset }) }] : []),
+        ...(canWrite ? [{ label: "重命名", key: "F2", action: () => openRenameAssetModal(team, asset) }] : []),
+        ...(canWrite && !isSkill ? [{ label: "移动到…", action: () => openMoveAssetsModal(team, [asset.id], state.currentFolder) }] : []),
+        ...(canWrite && !isSkill
+          ? [{
+              label: asset.isChecklist ? "取消自检表" : "设为自检表",
+              action: async () => {
+                await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${asset.id}`, "PATCH", { isChecklist: !asset.isChecklist });
+                await refreshActiveTeam();
+                renderShell();
+                showToast(asset.isChecklist ? "已取消自检清单标记" : "已设为交付前自检清单");
+              },
+            }]
+          : []),
+        { sep: true },
+        ...(asset.fileMeta?.objectKey
+          ? [{ label: "下载原件", action: () => handleDownloadByos(team, asset) }]
+          : [{ label: "下载 Markdown", action: () => api.saveMarkdown({ defaultName: `${asset.title}.md`, content: asset.content || "" }) }]),
+        { label: "复制标题", action: () => api.copyText(asset.title).then(() => showToast("已复制标题")) },
+        ...(canDel ? [{ sep: true }, { label: "删除", key: "Del", danger: true, action: () => deleteSingleAsset(team, asset) }] : []),
+      ];
+      openContextMenu(ev.clientX, ev.clientY, items);
+      return;
+    }
+
+    // 4. Folder row right-click
+    const folderRow = ev.target.closest("[data-open-folder]");
+    if (folderRow) {
+      ev.preventDefault();
+      const fp = folderRow.dataset.openFolder;
+      const items = [
+        { label: "打开文件夹", action: () => { state.currentFolder = fp; state.selectMode = false; state.selectedAssetIds = []; renderMainContent(); } },
+        ...(canWrite ? [{ label: "重命名", action: () => openRenameFolderModal(team, fp) }] : []),
+        ...(canWrite
+          ? [{
+              sep: true,
+            }, {
+              label: "删除文件夹",
+              danger: true,
+              action: async () => {
+                const ok = await askConfirm({ title: `删除文件夹「${fp.split("/").pop()}」`, message: "内部文件会自动移到上一级目录，不会丢失。", confirmLabel: "确认删除", danger: true });
+                if (!ok) return;
+                await api.apiCall(`/api/collab/teams/${team.id}/folders`, "POST", { action: "delete", path: fp });
+                await refreshActiveTeam();
+                renderShell();
+                showToast("已删除文件夹");
+              },
+            }]
+          : []),
+      ];
+      openContextMenu(ev.clientX, ev.clientY, items);
+      return;
+    }
+
+    // 5. File list whitespace right-click
+    if (ev.target.closest("#fileDropTarget") || ev.target.closest("#mainContent")) {
+      ev.preventDefault();
+      const items = [
+        ...(canWrite && state.activeLibraryTab === "files" ? [{ label: "新建目录", action: () => openCreateFolderModal(team) }] : []),
+        ...(canWrite ? [{ label: "上传文件 / 文件夹", action: () => openAssetEditorModal({ team, defaultTab: state.activeLibraryTab === "skills" ? "skill" : "file" }) }] : []),
+        { sep: true },
+        { label: "刷新", action: () => $("btnRefreshAll")?.click() },
+      ];
+      openContextMenu(ev.clientX, ev.clientY, items);
+    }
+  });
+
+  // Mouse Back Side-Button (button === 3) -> Go back cleanly
+  document.addEventListener("mouseup", (ev) => {
+    if (ev.button !== 3 || !state.user) return;
+    ev.preventDefault();
+    if ($("modalMask").classList.contains("open")) {
+      attemptCloseModal();
+    } else if (state.activeView === "asset_detail" || state.activeView === "members") {
+      state.activeView = "cloud";
+      state.detailSourceMode = false;
+      renderMainContent();
+    } else if (state.activeView === "cloud" && state.activeLibraryTab === "files" && state.currentFolder) {
+      const parts = state.currentFolder.split("/");
+      parts.pop();
+      state.currentFolder = parts.join("/");
+      state.selectMode = false;
+      state.selectedAssetIds = [];
+      renderMainContent();
+    }
+  });
+
+  // Global Keyboard Shortcuts (Ctrl+K/F, Esc, Enter confirm, Backspace up-dir, F2 rename, Delete)
+  document.addEventListener("keydown", (ev) => {
+    const modalOpen = $("modalMask").classList.contains("open");
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    const inInput = tag === "input" || tag === "textarea" || tag === "select" || document.activeElement?.isContentEditable;
+
+    if (ev.key === "Escape") {
+      if ($("ctxMenu")?.classList.contains("open")) {
+        closeContextMenu();
+        return;
+      }
+      if (modalOpen) {
+        attemptCloseModal();
+        return;
+      }
+      if (state.activeView === "asset_detail" || state.activeView === "members") {
+        state.activeView = "cloud";
+        state.detailSourceMode = false;
+        renderMainContent();
+        return;
+      }
+      if (state.activeView === "cloud" && (state.ragQuery || state.ragResult)) {
+        state.ragQuery = "";
+        state.ragResult = null;
+        renderMainContent();
+        return;
+      }
+      if (state.selectedAssetIds.length || state.selectMode) {
+        state.selectMode = false;
+        state.selectedAssetIds = [];
+        renderMainContent();
+      }
+      return;
+    }
+
+    if (modalOpen && ev.key === "Enter" && !inInput && typeof modalEnterHandler === "function") {
+      ev.preventDefault();
+      modalEnterHandler();
+      return;
+    }
+
+    if (!state.user || modalOpen) return;
+
+    // Ctrl+K / Ctrl+F -> Focus Cloud RAG Search
+    if ((ev.ctrlKey || ev.metaKey) && (ev.key.toLowerCase() === "k" || ev.key.toLowerCase() === "f")) {
+      ev.preventDefault();
+      if (state.activeView !== "cloud") {
+        state.activeView = "cloud";
+        renderShell();
+      }
+      const inp = $("ragQueryInput");
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+      return;
+    }
+
+    if (inInput) return;
+
+    // Backspace -> Parent directory
+    if (ev.key === "Backspace" && state.activeView === "cloud" && state.activeLibraryTab === "files" && state.currentFolder) {
+      ev.preventDefault();
+      const parts = state.currentFolder.split("/");
+      parts.pop();
+      state.currentFolder = parts.join("/");
+      state.selectMode = false;
+      state.selectedAssetIds = [];
+      renderMainContent();
+      return;
+    }
+
+    // F2 -> Rename single selected file
+    if (ev.key === "F2" && state.activeView === "cloud" && state.activeTeamDetail?.canWrite && state.selectedAssetIds.length === 1) {
+      const asset = (state.activeTeamDetail.assets || []).find((a) => a.id === state.selectedAssetIds[0]);
+      if (asset) {
+        ev.preventDefault();
+        openRenameAssetModal(state.activeTeamDetail, asset);
+      }
+      return;
+    }
+
+    // Delete -> Delete selected file(s)
+    if (ev.key === "Delete" && state.activeView === "cloud" && state.activeTeamDetail?.canWrite && state.selectedAssetIds.length > 0) {
+      ev.preventDefault();
+      if (state.selectedAssetIds.length === 1) {
+        const asset = (state.activeTeamDetail.assets || []).find((a) => a.id === state.selectedAssetIds[0]);
+        if (asset) deleteSingleAsset(state.activeTeamDetail, asset);
+      } else {
+        $("btnBatchDelete")?.click();
+      }
+    }
+  });
 
   $("btnRefreshAll").onclick = () => {
     if (state.refreshingAll) return;
@@ -3541,12 +4370,6 @@
     if (!state.user) return;
     await refreshActiveTeam();
     if (state.activeView === "cloud") renderShell();
-  });
-
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && $("modalMask").classList.contains("open")) {
-      closeModal();
-    }
   });
 
   loadAllData();

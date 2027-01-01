@@ -182,6 +182,17 @@ export function createQutAragServer({
         return sendJson(res, 200, { ok: true, data: { token: r.token } });
       }
 
+      if (method === "POST" && pathname === "/api/auth/profile") {
+        const actor = authService.resolveSessionFromReq(req);
+        if (!actor) return sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } });
+        const body = await readJsonBody(req).catch(() => null);
+        if (!body) return sendJson(res, 400, { ok: false, error: { code: "INVALID_JSON", message: "请求格式不正确" } });
+        const r = authService.updateDisplayName(actor.uid, body.displayName);
+        if (!r.ok) return sendJson(res, r.status || 400, { ok: false, error: { code: r.code, message: r.error } });
+        spaceService.syncUserDisplayName(actor.uid, r.user.displayName);
+        return sendJson(res, 200, { ok: true, data: { user: r.user } });
+      }
+
       // ---- MCP, PAT, Simple Assets, RAG, Parse/VLM ----
       if (await mcpExt.handleRequest(req, res, pathname)) return;
 

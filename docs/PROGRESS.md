@@ -30,14 +30,15 @@
 - [x] **Phase B 图纸多模态、冲突体检、样板拉取与入库自动标准化**：上传图片自动调用 VLM（`Qwen/Qwen2.5-VL-7B-Instruct`）生成统一格式 Markdown 图注进入 Hybrid RAG；上传普通文档自动经轻量 LLM（`Qwen/Qwen2.5-7B-Instruct`）清洗为「顶部 YAML 适用场景/检索别名 + 扁平 Markdown 表格」统一格式（超长文仅补头防截断，异常降级不阻塞）；桌面端详情页统一可视化表格阅读器；详情页一键「冲突检测」；MCP `get_asset_download_url` 直连拉取二进制样板。
 - [x] **三角色权限组与课程只读空间（RBAC）**：落地管理员 / 教师 / 学生三种全局角色与 `standard / course / personal` 三类空间；新增教师认证码（`TCH-XXXXXXXX`）自助升级与管理员「角色权限」面板；课程空间对学生纯只读，MCP 检索自动三层联合并按「个人空间 > 课程空间 > 公共标准库」裁决。
 - [x] **与旧 Harness 彻底切割（独立开源栈）**：移除 4,550 行旧 `collab-service.mjs`，建成纯 Node 22 独立服务端（`index.mjs` + `auth-service.mjs` + `space-service.mjs` + `s3-signer.mjs` + `Dockerfile` + `docker-compose.yml`）；VPS 起独立容器 `qut-arag-server` 并无损迁移公共标准库与向量库；桌面端与 MCP 全面去 `cocollab` 化（`qut-arag`、`qar_pat_`、自动清理旧条目）。
+- [x] **桌面端原生交互补齐（P0 + P1 + P2）**：全域上下文右键菜单（文件/目录/空白/侧栏空间/选中文本）、完整快捷键与鼠标侧键（登录回车、`Ctrl+K/F` 搜索、`Esc` 逐层返回、`Backspace` 上级目录、`F2` 重命名、`Del` 删除、`Ctrl+Enter` 保存）、软件内文件拖拽入目录与 `Ctrl/Shift` 多选、自助修改姓名与密码、退出/删除空间与成员设管理/移除、滚动位置记忆、未保存编辑防误关、批量上传进度条及代码块一键复制。
 
 ---
 
 ## 三、质量门禁清单
 
-- 独立服务端端到端（认证 + 三角色 RBAC + 课程空间 + 三层 MCP）与 RAG 单测：`server/server.test.mjs` + `server/rag-engine.test.mjs`（19/19 通过）
+- 独立服务端端到端（认证 + 三角色 RBAC + 课程空间 + 成员与空间生命周期 + 三层 MCP）与 RAG 单测：`server/server.test.mjs` + `server/rag-engine.test.mjs`（19/19 通过）
 - 客户端契约与 MCP 安装器单测：`desktop/tests/desktop.test.cjs`（3/3 通过，含旧 `cocollab` 自动清理验证）
-- Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（13 视口全部通过，含统一可视化表格、2D 语义地图与管理员「角色权限」页，主 CTA ≤ 1、零水平溢出）
+- Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（15 视口全部通过，含右键菜单与账号安全弹窗，主 CTA ≤ 1、零水平溢出）
 - Windows 完整性级别修复：`scripts/build-win.ps1` 打包后自动执行 `icacls .\release\win-unpacked /setintegritylevel "(OI)(CI)M" /T /Q`，避免继承 `f:\api` 的 `Low Mandatory Level` 导致 SmartScreen 拦截或 Chromium 沙箱报错。
 
 ---

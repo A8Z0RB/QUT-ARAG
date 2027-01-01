@@ -518,6 +518,27 @@ async function snap(win, name) {
   await auditViewport(win, "13-roles-admin");
   await snap(win, "13-roles-admin.png");
 
+  // 9. Right-click Context Menu on file row + Account Settings modal
+  await win.webContents.executeJavaScript(`document.querySelector('[data-side-team="team-demo-1"]').click();`);
+  await delay(300);
+  await win.webContents.executeJavaScript(`document.querySelector('[data-lib-tab="files"]').click();`);
+  await delay(250);
+  const ctxCount = await win.webContents.executeJavaScript(`(() => {
+    const row = document.querySelector('[data-open-asset]');
+    const r = row.getBoundingClientRect();
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 140, clientY: r.top + 14 }));
+    return document.querySelectorAll('#ctxMenu.open .ctx-item').length;
+  })()`);
+  assert.ok(ctxCount >= 6, "14-context-menu: expected >= 6 context menu actions on file row, got " + ctxCount);
+  await auditViewport(win, "14-context-menu");
+  await snap(win, "14-context-menu.png");
+
+  await win.webContents.executeJavaScript(`document.getElementById("btnAccountSettings").click();`);
+  await delay(250);
+  await auditViewport(win, "15-account-settings");
+  await snap(win, "15-account-settings.png");
+  await win.webContents.executeJavaScript(`document.getElementById("acClose").click();`);
+
   console.log("SIDEBAR_UI_PASSED");
   server.close();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
