@@ -997,3 +997,130 @@ test("MCP exposes downloadable template metadata and get_asset_download_url for 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Auto-normalization converts raw uploads into unified YAML+table Markdown, skips skills/memos/normalized docs, and handles huge docs + fallback", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cocollab-norm-test-"));
+  let llmCalls = 0;
+  let failLlm = false;
+  const savedAssets = [];
+
+  const mockFetch = async (url, init) => {
+    if (String(url).endsWith("/chat/completions")) {
+      llmCalls++;
+      if (failLlm) return { ok: false, status: 503, text: async () => "Upstream Down" };
+      const body = JSON.parse(init.body);
+      const prompt = String(body.messages?.[0]?.content || "");
+      if (prompt.includes("不要输出正文")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { content: "---\n适用场景: 大型规范全文参考\n检索别名: 规范 / 条文 / 全文\n---" } }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: [
+                  "---",
+                  "适用场景: CAD 方案平面图图层与线宽配置",
+                  "检索别名: 图层名 / 墙线 / 柱网线宽 / 打印笔宽",
+                  "---",
+                  "",
+                  "# 图层与线宽标准",
+                  "",
+                  "| 图层名 | 线宽 | 说明 |",
+                  "| --- | --- | --- |",
+                  "| `A-WALL` | 0.35mm | 承重墙 |",
+                  "| `S-COL` | 0.35mm | 结构柱 |",
+                ].join("\n"),
+              },
+            },
+          ],
+        }),
+      };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const team = { id: "t-norm", name: "公共标准库", isStandardLibrary: true, assets: [] };
+  const fakeCollab = {
+    resolveActor: () => ({ uid: "1", displayName: "管理员" }),
+    listTeamsForActor: () => [{ id: team.id, name: team.name, isStandardLibrary: true }],
+    getTeamRawForActor: () => ({ team }),
+    upsertAssetDirect: (_a, args) => {
+      const asset = { id: `a-${savedAssets.length + 1}`, ...args, version: 1 };
+      savedAssets.push(asset);
+      team.assets.push(asset);
+      return { ok: true, asset, revision: savedAssets.length, team };
+    },
+  };
+
+  const ext = createTeamSyncExtension({
+    dataDir: dir,
+    collabService: fakeCollab,
+    readJsonBody: async (req) => req._body,
+    normalizeConfig: { enabled: true, baseUrl: "https://mock.norm/v1", apiKey: "test-key", model: "Qwen/Qwen2.5-7B-Instruct" },
+    fetchImpl: mockFetch,
+  });
+
+  const postAsset = async (body) => {
+    let status = 200;
+    let payload = "";
+    const req = { method: "POST", url: `/client-api/collab/teams/${team.id}/simple-assets`, headers: {}, _body: body };
+    const res = {
+      writableEnded: false,
+      writeHead(s) { status = s; },
+      end(d) { this.writableEnded = true; payload = String(d || ""); },
+    };
+    await ext.handleRequest(req, res, `/client-api/collab/teams/${team.id}/simple-assets`);
+    return { status, json: JSON.parse(payload) };
+  };
+
+  try {
+    // 1. Raw messy doc -> auto-normalized to unified YAML + table Markdown
+    const r1 = await postAsset({
+      kind: "doc",
+      title: "图层杂记",
+      content: "平时画图承重墙放A-WALL线宽0.35mm，结构柱放S-COL也是0.35mm，不要乱建图层。",
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.json.data.autoNormalized, true);
+    assert.ok(r1.json.data.asset.content.startsWith("---\n适用场景:"));
+    assert.ok(r1.json.data.asset.content.includes("| `A-WALL` | 0.35mm |"));
+    assert.equal(llmCalls, 1);
+
+    // 2. Already normalized doc, Skill, and 设计决策备忘.md -> 0 extra LLM calls
+    const r2 = await postAsset({ kind: "doc", title: "已标准化", content: r1.json.data.asset.content });
+    assert.equal(r2.json.data.autoNormalized, false);
+    const r3 = await postAsset({ kind: "skill", title: "cad-skill", content: "这是一个超过三十个字的 Skill 指令正文内容，不应该被自动改写。" });
+    assert.equal(r3.json.data.autoNormalized, false);
+    const r4 = await postAsset({ kind: "doc", slug: "design-decisions", title: "设计决策备忘.md", content: "- [柱网] 主展厅采用 18m 无柱空间（方案创意需要，覆盖默认柱距）。" });
+    assert.equal(r4.json.data.autoNormalized, false);
+    assert.equal(llmCalls, 1);
+
+    // 3. Huge doc (> 8000 chars) -> header_only mode, zero body loss
+    const hugeBody = "第5.5.17条 建筑安全疏散距离须满足表内限值要求。".repeat(420);
+    const r5 = await postAsset({ kind: "doc", title: "超长规范", content: hugeBody });
+    assert.equal(r5.json.data.autoNormalized, true);
+    assert.ok(r5.json.data.asset.content.startsWith("---\n适用场景:"));
+    assert.ok(r5.json.data.asset.content.includes(hugeBody));
+    assert.equal(llmCalls, 2);
+
+    // 4. Upstream LLM error -> graceful fallback to original content without failing upload
+    failLlm = true;
+    const rawFallback = "这是一段容灾测试文本，上游标准化模型不可用时必须原样保留入库，不能阻塞上传。";
+    const r6 = await postAsset({ kind: "doc", title: "容灾测试", content: rawFallback });
+    assert.equal(r6.status, 200);
+    assert.equal(r6.json.data.autoNormalized, false);
+    assert.equal(r6.json.data.asset.content, rawFallback);
+  } finally {
+    ext.ragEngine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

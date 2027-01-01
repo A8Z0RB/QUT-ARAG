@@ -13,6 +13,8 @@ import { createRagEngine, extractTextFromPdfBuffer } from "./rag-engine.mjs";
 const SUPPORTED_PROTOCOL = "2025-03-26";
 const DEFAULT_VLM_BASE_URL = "https://api.siliconflow.cn/v1";
 const DEFAULT_VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct";
+const DEFAULT_NORMALIZE_MODEL = "Qwen/Qwen2.5-7B-Instruct";
+const NORMALIZE_FULL_MAX_CHARS = 8000;
 
 const MCP_BASE_INSTRUCTIONS = [
   "You are connected to the user's Cocollab Dual-Layer Cloud Knowledge Base & Standards MCP (Public Standard Library + Design Spaces).",
@@ -187,10 +189,119 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, vlmConfig = null, fetchImpl = globalThis.fetch }) {
+export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, vlmConfig = null, normalizeConfig = null, fetchImpl = globalThis.fetch }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const patFile = path.join(dataDir, "teamsync-pats.json");
   const ragEngine = createRagEngine({ dataDir, fetchImpl });
+
+  function getNormalizeCfg() {
+    const flagRaw = normalizeConfig?.enabled ?? process.env.RAG_NORMALIZE_ENABLED;
+    const disabledByFlag = flagRaw === false || /^(0|false|off|no)$/i.test(String(flagRaw ?? "").trim());
+    const baseUrl = String(
+      normalizeConfig?.baseUrl ??
+        process.env.RAG_NORMALIZE_BASE_URL ??
+        process.env.RAG_EMBEDDING_BASE_URL ??
+        DEFAULT_VLM_BASE_URL
+    )
+      .trim()
+      .replace(/\/+$/, "");
+    const apiKey = String(
+      normalizeConfig?.apiKey ??
+        process.env.RAG_NORMALIZE_API_KEY ??
+        process.env.RAG_EMBEDDING_API_KEY ??
+        ""
+    ).trim();
+    const model = String(
+      normalizeConfig?.model ?? process.env.RAG_NORMALIZE_MODEL ?? DEFAULT_NORMALIZE_MODEL
+    ).trim();
+    return { enabled: !disabledByFlag && Boolean(apiKey && baseUrl && model), baseUrl, apiKey, model };
+  }
+
+  function isAlreadyNormalizedDoc(text) {
+    const s = String(text || "").replace(/\r\n/g, "\n").trim();
+    return /^---\n[\s\S]{1,800}?(?:适用场景|检索别名)\s*:[\s\S]{0,800}?\n---(?:\n|$)/.test(s);
+  }
+
+  function stripOuterMarkdownFence(text) {
+    const s = String(text || "").trim();
+    const m = s.match(/^```(?:markdown|md)?\r?\n([\s\S]*?)\r?\n```$/i);
+    return m ? m[1].trim() : s;
+  }
+
+  async function normalizeDocWithLlm({ title = "", content = "" }) {
+    const raw = String(content || "").replace(/\r\n/g, "\n").trim();
+    if (!raw || raw.length < 30 || isAlreadyNormalizedDoc(raw)) {
+      return { content: raw, normalized: false };
+    }
+    const cfg = getNormalizeCfg();
+    if (!cfg.enabled) {
+      return { content: raw, normalized: false };
+    }
+
+    const isHuge = raw.length > NORMALIZE_FULL_MAX_CHARS;
+    const prompt = isHuge
+      ? [
+          `请为下面这份知识库文档（标题：${title || "未命名"}）生成统一的 YAML Frontmatter 元信息头，用于云端 RAG 检索与统一展示。`,
+          "严格仅输出如下 4 行 YAML（不要输出正文、不要加代码块包裹）：",
+          "---",
+          "适用场景: <一句话概括这份文档在什么任务/阶段使用>",
+          "检索别名: <6~10 个学生或工程师常用的口语搜索词，用 / 分隔>",
+          "---",
+          "",
+          "文档节选：",
+          raw.slice(0, 3000),
+        ].join("\n")
+      : [
+          `请将下面这份知识库资料（标题：${title || "未命名"}）清洗并整理为 QUT-ARAG 统一标准 Markdown 格式，直接输出 Markdown 正文（不要用 \`\`\`markdown 包裹）。`,
+          "严格要求：",
+          "1. 开头必须包含如下 YAML Frontmatter 元信息：",
+          "---",
+          "适用场景: <一句话概括适用任务/阶段>",
+          "检索别名: <6~10 个口语化/同义检索词，用 / 分隔>",
+          "---",
+          "2. 严禁修改、省略或编造原文中的任何数字、单位、尺寸、图层名、条款编号或限制条件！",
+          "3. 去除 PDF/Word 复制带来的多余断行、页眉页脚、页码噪音；用清晰的 `#` / `##` 标题分段。",
+          "4. 原文中包含成组参数、尺寸、图层、对比项或清单时，优先整理为扁平单层表头的 Markdown 表格（不要合并单元格）。",
+          "5. 保持客观克制、信息高密度，不要添加客套话或总结废话。",
+          "",
+          "原始资料：",
+          raw,
+        ].join("\n");
+
+    const resp = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature: 0.1,
+        max_tokens: isHuge ? 240 : 4096,
+        messages: [{ role: "user", content: prompt }],
+      }),
+      signal: AbortSignal.timeout(18000),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(`Normalize HTTP ${resp.status}: ${txt.slice(0, 120)}`);
+    }
+    const json = await resp.json();
+    const out = stripOuterMarkdownFence(json?.choices?.[0]?.message?.content || "");
+    if (!out) return { content: raw, normalized: false };
+
+    if (isHuge) {
+      const fm = out.match(/^---\n[\s\S]{1,600}?\n---/);
+      if (!fm) return { content: raw, normalized: false };
+      return { content: `${fm[0]}\n\n${raw}`, normalized: true, mode: "header_only", model: cfg.model };
+    }
+
+    // Sanity check: never accept severely truncated output (< 45% of original length for long docs)
+    if (raw.length > 200 && out.length < raw.length * 0.45) {
+      return { content: raw, normalized: false };
+    }
+    return { content: out, normalized: true, mode: "full", model: cfg.model };
+  }
 
   function getVlmCfg() {
     const baseUrl = String(
@@ -213,12 +324,18 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     const cleanMime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(mimeType) ? mimeType : "image/png";
     const dataUrl = `data:${cleanMime};base64,${buf.toString("base64")}`;
     const prompt = [
-      `请将这张建筑/工程/设计参考图（文件名：${fileName || "未命名图片"}）转化为简洁、高密度的 Markdown 检索摘要，供云端知识库 RAG 检索使用。`,
-      "请按以下结构输出（仅写图中真实可见的信息，严禁编造数字）：",
-      "1. **图面类型与主题**（如平面图/剖面图/构造节点详图/图层线宽表/人体工学尺寸图/排版范例）",
-      "2. **核心尺寸、数值与标注**（若有表格或尺寸数字请用 Markdown 列表或表格准确抄录）",
-      "3. **图层、线宽、构造或表达要点**",
-      "4. **适用场景与检索关键词**（5~10 个高频专业词）",
+      `请将这张建筑/工程/设计参考图（文件名：${fileName || "未命名图片"}）转化为 QUT-ARAG 统一标准 Markdown 检索卡片，供云端知识库 RAG 检索与统一可视化展示（不要用 \`\`\`markdown 包裹）。`,
+      "严格按以下格式输出（仅写图中真实可见的信息，严禁编造数字）：",
+      "---",
+      "适用场景: <一句话概括图面类型与适用任务>",
+      "检索别名: <6~10 个高频专业词与口语搜索词，用 / 分隔>",
+      "---",
+      "",
+      "## 核心尺寸与参数",
+      "（若有尺寸、线宽、图层或表格信息，请用扁平 Markdown 表格准确抄录）",
+      "",
+      "## 构造与表达要点",
+      "（用简洁要点列出图层、线宽、构造做法或表达规则）",
     ].join("\n");
 
     const resp = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
@@ -735,10 +852,30 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
       const body = await readJsonBody(req).catch(() => ({}));
       const cleanKind = body.kind === "workflow" ? "skill" : body.kind;
-      const r = collabService.upsertAssetDirect(actor, { ...body, kind: cleanKind, teamId: simpleUpsertMatch[1] });
+      let finalContent = body.content;
+      let autoNormalized = false;
+      const shouldNormalize =
+        body.skipNormalize !== true &&
+        cleanKind !== "skill" &&
+        !isOverrideMemoAsset({ kind: cleanKind || "doc", slug: body.slug, title: body.title }) &&
+        typeof finalContent === "string" &&
+        finalContent.trim().length >= 30 &&
+        !isAlreadyNormalizedDoc(finalContent);
+      if (shouldNormalize) {
+        try {
+          const norm = await normalizeDocWithLlm({ title: body.title || "", content: finalContent });
+          if (norm.normalized && norm.content) {
+            finalContent = norm.content;
+            autoNormalized = true;
+          }
+        } catch (err) {
+          console.error("[mcp-extension] Auto-normalize fallback to raw content:", err?.message || err);
+        }
+      }
+      const r = collabService.upsertAssetDirect(actor, { ...body, content: finalContent, kind: cleanKind, teamId: simpleUpsertMatch[1] });
       if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "UPSERT_FAILED", message: r.error } }); return true; }
       const ragStatus = r.team ? await ragEngine.warmTeamVectors(r.team) : null;
-      sendJson(res, 200, { ok: true, data: { asset: r.asset, revision: r.revision, ragStatus } });
+      sendJson(res, 200, { ok: true, data: { asset: r.asset, revision: r.revision, ragStatus, autoNormalized } });
       return true;
     }
 

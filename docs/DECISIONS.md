@@ -91,3 +91,4 @@
   - **VLM 图转文索引**：新增 `POST /client-api/collab/describe-image`，复用 SiliconFlow 多模态视觉模型（默认 `Qwen/Qwen2.5-VL-7B-Instruct`）将上传的图片（`.png/.jpg/.jpeg/.webp`）自动转为结构化 Markdown 图注存入 `asset.content` 进入 Hybrid RAG；MCP 检索结果同步附带 `attachment.isImage = true` 元信息；VLM 异常时静默降级保留原图，不阻塞上传。
   - **跨文档冲突体检**：新增 `POST /client-api/collab/teams/:id/rag/conflicts` 与详情页「冲突检测」按钮，基于已有向量与词频对目标条目的关键条款（含数值/单位/图层名）做跨文档比对，优先标出 `value_diff`（如 `0.35mm` vs `0.50mm`）并支持一键跳转对照。
   - **二进制样板文件 MCP 直连拉取**：不引入繁琐的文档强/弱分类，保持知识库极简；二进制样板（`.dwt/.ctb/.3dm/.gh/.dwg` 等）原件存对象存储、伴生说明卡进 Hybrid RAG，MCP 新增 `get_asset_download_url` 签发 5 分钟直连下载链接 + `sha256` 供 Agent 按需拉取到本地工作区并本地缓存复用。
+  - **入库自动标准化与统一可视化阅读**：在 `POST /simple-assets` 接入轻量 LLM 自动清洗管线（默认 SiliconFlow `Qwen/Qwen2.5-7B-Instruct`），上传任意原始文档时自动补齐统一 YAML 元信息（`适用场景`、`检索别名`）并将成组参数整理为扁平 Markdown 表格（严禁篡改数值；超 8000 字长文仅补头防截断；自动跳过 Skill、`设计决策备忘.md` 与已标准化条目；上游异常静默回退原文不阻塞上传）；VLM 图片摘要 prompt 同步对齐同一格式；桌面端详情页内置零依赖 XSS 安全 Markdown 渲染器统一呈现。
