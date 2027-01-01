@@ -44,6 +44,9 @@
     ragLoading: false,
     teamLoading: false,
     mcpLoading: false,
+    mapLoading: false,
+    mapData: null,
+    mapFilterGroup: "",
     refreshingAll: false,
     skillTargets: ["universal"],
     skillTargetCatalog: [],
@@ -397,9 +400,47 @@
 
   // ---- Async Loading & SWR Cache Helpers ----
   const teamCache = new Map(); // teamId -> { detail, ragStatus, ts }
+  const mapCache = new Map(); // teamId -> { data, ts }
   let teamReqSeq = 0;
   let ragReqSeq = 0;
   let mcpReqSeq = 0;
+  let mapReqSeq = 0;
+
+  const MAP_PALETTE = ["#DCE4EE", "#7FA6C9", "#8BB89E", "#C9B38C", "#A49DC4", "#C9968B"];
+
+  async function refreshVectorMap(targetId = state.activeTeamId, force = false) {
+    const tid = String(targetId || "").trim();
+    const seq = ++mapReqSeq;
+    if (!tid) {
+      state.mapData = null;
+      state.mapLoading = false;
+      return;
+    }
+    const cached = !force ? mapCache.get(tid) : null;
+    if (cached) {
+      state.mapData = cached.data;
+      state.mapLoading = false;
+      if (state.activeView === "cloud" && state.activeLibraryTab === "map") renderMainContent();
+    } else {
+      state.mapLoading = true;
+      if (state.activeView === "cloud" && state.activeLibraryTab === "map") renderMainContent();
+    }
+    try {
+      const data = await api.apiCall(`/api/collab/teams/${tid}/rag/map`);
+      mapCache.set(tid, { data, ts: Date.now() });
+      if (seq !== mapReqSeq || state.activeTeamId !== tid) return;
+      state.mapData = data;
+    } catch (err) {
+      if (seq !== mapReqSeq) return;
+      if (!cached) state.mapData = null;
+      showToast(err);
+    } finally {
+      if (seq === mapReqSeq) {
+        state.mapLoading = false;
+        if (state.activeView === "cloud" && state.activeLibraryTab === "map") renderMainContent();
+      }
+    }
+  }
 
   function renderSkeletonBlock(title = "加载中…") {
     return `
@@ -648,6 +689,8 @@
           state.ragResult = null;
           state.ragLoading = false;
           state.detailSourceMode = false;
+          state.mapFilterGroup = "";
+          state.mapData = mapCache.get(nextId)?.data || null;
           resetFolderSelectionState();
           api.setActiveTeam(nextId).catch(() => {});
           if (state.activeView === "asset_detail" || state.activeView === "members") {
@@ -668,6 +711,9 @@
           refreshActiveTeam(nextId).then(() => {
             if (state.activeTeamId === nextId && state.user) renderShell();
           });
+          if (state.activeLibraryTab === "map") {
+            refreshVectorMap(nextId);
+          }
         };
       });
     };
@@ -835,9 +881,78 @@
       const localVer = localSkillVerMap.get(a.slug) || 0;
       return localVer > 0 && Number(a.version || 1) > localVer;
     });
-    const isFilesTab = state.activeLibraryTab !== "skills";
+    const isFilesTab = state.activeLibraryTab === "files";
+    const isMapTab = state.activeLibraryTab === "map";
+    const isSkillsTab = state.activeLibraryTab === "skills";
     const hasStorage = Boolean(team.storage?.configured);
     const showingRag = Boolean(state.ragLoading || state.ragResult);
+
+    const renderVectorMapHtml = () => {
+      if (state.mapLoading && !state.mapData) {
+        return `<div class="vmap-card"><div class="empty-state">正在计算切片语义坐标…</div></div>`;
+      }
+      const md = state.mapData;
+      if (!md || !md.points || !md.points.length) {
+        return `<div class="vmap-card"><div class="empty-state">当前空间暂无可投影的知识切片，上传文档后将自动生成 2D 语义分布图。</div></div>`;
+      }
+      const W = 760;
+      const H = 370;
+      const groups = md.groups || [];
+      const groupColor = new Map(groups.map((g, i) => [g.key, MAP_PALETTE[i % MAP_PALETTE.length]]));
+      const activeGroup = state.mapFilterGroup && groups.some((g) => g.key === state.mapFilterGroup) ? state.mapFilterGroup : "";
+      const modeLabel = md.mode === "pca_2d" ? "1024D → 2D PCA 向量投影" : "词频语义 MDS 2D 投影";
+
+      const circles = md.points
+        .map((p, idx) => {
+          const cx = (p.x * W).toFixed(1);
+          const cy = ((1 - p.y) * H).toFixed(1);
+          const col = groupColor.get(p.groupKey) || MAP_PALETTE[0];
+          const dimmed = activeGroup && p.groupKey !== activeGroup;
+          return `<circle class="vmap-dot ${dimmed ? "dimmed" : ""}" cx="${cx}" cy="${cy}" r="5.5" fill="${col}" data-map-idx="${idx}" data-map-asset="${esc(p.assetId)}" />`;
+        })
+        .join("");
+
+      const gaps = (md.blindSpots || [])
+        .map((b, idx) => {
+          const cx = (b.x * W).toFixed(1);
+          const cy = ((1 - b.y) * H).toFixed(1);
+          return `<circle class="vmap-gap" cx="${cx}" cy="${cy}" r="7" data-gap-idx="${idx}" />`;
+        })
+        .join("");
+
+      return `
+        <div class="vmap-card">
+          <div class="vmap-head">
+            <span class="micro tabular">${md.totalChunks} 个切片点位 · ${modeLabel}${md.blindSpots?.length ? ` · ${md.blindSpots.length} 处检索盲区` : ""}</span>
+            <span class="micro">悬停查看切片 · 点击圆点直达详情</span>
+          </div>
+          <div class="vmap-stage">
+            <svg class="vmap-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="知识库切片 2D 语义分布图">
+              <line x1="${W / 2}" y1="16" x2="${W / 2}" y2="${H - 16}" class="vmap-axis" />
+              <line x1="16" y1="${H / 2}" x2="${W - 16}" y2="${H / 2}" class="vmap-axis" />
+              <circle cx="${W / 2}" cy="${H / 2}" r="96" class="vmap-ring" />
+              <circle cx="${W / 2}" cy="${H / 2}" r="168" class="vmap-ring" />
+              ${circles}
+              ${gaps}
+            </svg>
+          </div>
+          <div id="vmapInspect" class="vmap-inspect">
+            <span class="micro">将鼠标移到任意圆点上查看对应切片的标题、章节与正文摘要；位置越近表示语义越相近。</span>
+          </div>
+          <div class="vmap-legend">
+            <button type="button" class="vmap-chip ${!activeGroup ? "active" : ""}" data-map-group="">全部 (${md.totalChunks})</button>
+            ${groups
+              .slice(0, 8)
+              .map((g, i) => {
+                const col = MAP_PALETTE[i % MAP_PALETTE.length];
+                return `<button type="button" class="vmap-chip ${activeGroup === g.key ? "active" : ""}" data-map-group="${esc(g.key)}"><span class="vmap-swatch" style="background:${col};"></span><span>${esc(g.key)}</span><span class="tabular" style="opacity:0.65;">${g.count}</span></button>`;
+              })
+              .join("")}
+            ${md.blindSpots?.length ? `<span class="vmap-chip" style="cursor:default;"><span class="vmap-swatch-gap"></span><span>0 命中盲区 (${md.blindSpots.length})</span></span>` : ""}
+          </div>
+        </div>
+      `;
+    };
 
     const renderRagResultsHtml = () => {
       if (state.ragLoading) {
@@ -1037,7 +1152,8 @@
       <div class="section-bar" style="margin-bottom:10px;">
         <div class="seg">
           <button type="button" class="seg-btn ${isFilesTab ? "active" : ""}" data-lib-tab="files">知识文件 (${nonSkillCount})</button>
-          <button type="button" class="seg-btn ${!isFilesTab ? "active" : ""}" data-lib-tab="skills">Skills (${skillAssets.length})</button>
+          <button type="button" class="seg-btn ${isMapTab ? "active" : ""}" data-lib-tab="map">语义地图</button>
+          <button type="button" class="seg-btn ${isSkillsTab ? "active" : ""}" data-lib-tab="skills">Skills (${skillAssets.length})</button>
         </div>
         ${
           isFilesTab && !showingRag
@@ -1046,7 +1162,9 @@
                 <button type="button" id="btnToggleSort" class="btn ghost sm" title="切换排序方式">${state.sortBy === "updated" ? "按时间" : "按名称"}</button>
                 ${canWrite && directFiles.length ? `<button type="button" id="btnToggleSelect" class="btn ghost sm">${state.selectMode ? "退出批量" : "批量"}</button>` : ""}
               </div>`
-            : !isFilesTab && !showingRag && skillAssets.length
+            : isMapTab && !showingRag
+            ? `<button type="button" id="btnRefreshMap" class="btn ghost sm">${state.mapLoading ? "计算中…" : "重新投影"}</button>`
+            : isSkillsTab && !showingRag && skillAssets.length
             ? `<button type="button" id="btnSyncAllSkills" class="btn ${!canWrite ? "primary" : ""} sm" title="将本空间全部 Skills 一键拉取或更新到本机 Agent 目录">${syncAllLabel}</button>`
             : ""
         }
@@ -1057,6 +1175,8 @@
           ? renderRagResultsHtml()
           : isFilesTab
           ? `${renderBreadcrumbsHtml()}${canWrite && state.selectMode ? renderBatchBarHtml() : ""}${renderFilesListHtml()}`
+          : isMapTab
+          ? renderVectorMapHtml()
           : renderSkillsListHtml()
       }
     `;
@@ -1085,6 +1205,14 @@
         state.activeLibraryTab = btn.dataset.libTab;
         state.selectMode = false;
         state.selectedAssetIds = [];
+        if (state.activeLibraryTab === "map") {
+          state.ragQuery = "";
+          state.ragResult = null;
+          state.ragLoading = false;
+          renderMainContent();
+          refreshVectorMap(team.id);
+          return;
+        }
         if (state.ragQuery && state.ragResult) {
           runRagSearch(state.ragQuery);
         } else {
@@ -1092,6 +1220,56 @@
         }
       };
     });
+
+    $("btnRefreshMap")?.addEventListener("click", () => refreshVectorMap(team.id, true));
+    if (isMapTab && state.mapData) {
+      const inspectEl = $("vmapInspect");
+      const allDots = host.querySelectorAll("[data-map-idx]");
+      allDots.forEach((dot) => {
+        dot.addEventListener("mouseenter", () => {
+          const p = state.mapData?.points?.[Number(dot.dataset.mapIdx)];
+          if (!p || !inspectEl) return;
+          allDots.forEach((d) => d.classList.toggle("sibling", d.dataset.mapAsset === p.assetId));
+          inspectEl.innerHTML = `
+            <div class="row-flex" style="margin-bottom:4px;">
+              <span class="row-title" style="font-size:12px;">${esc(p.title)}</span>
+              <span class="micro tabular">${esc(p.folder || "根目录")} · 切片 #${p.chunkIndex + 1}${p.sectionPath && p.sectionPath !== p.title ? ` · ${esc(p.sectionPath)}` : ""}</span>
+            </div>
+            <div class="micro" style="color:var(--cc-ink-2);line-height:1.5;">${esc(p.excerpt)}</div>
+          `;
+        });
+        dot.addEventListener("mouseleave", () => {
+          allDots.forEach((d) => d.classList.remove("sibling"));
+        });
+        dot.addEventListener("click", () => {
+          const aid = dot.dataset.mapAsset;
+          if (!aid) return;
+          state.activeAssetId = aid;
+          state.detailSourceMode = false;
+          state.activeView = "asset_detail";
+          renderShell();
+        });
+      });
+      host.querySelectorAll("[data-gap-idx]").forEach((gEl) => {
+        gEl.addEventListener("mouseenter", () => {
+          const g = state.mapData?.blindSpots?.[Number(gEl.dataset.gapIdx)];
+          if (!g || !inspectEl) return;
+          inspectEl.innerHTML = `
+            <div class="row-flex" style="margin-bottom:4px;">
+              <span class="row-title" style="font-size:12px;color:var(--cc-warn);">检索盲区：${esc(g.query)}</span>
+              <span class="micro tabular">0 命中 · 累计搜索 ${g.count} 次</span>
+            </div>
+            <div class="micro" style="color:var(--cc-ink-2);">该位置附近缺少覆盖此问题的知识切片，建议在对应主题补充规范文档。</div>
+          `;
+        });
+      });
+      host.querySelectorAll("[data-map-group]").forEach((chip) => {
+        chip.onclick = () => {
+          state.mapFilterGroup = chip.dataset.mapGroup || "";
+          renderMainContent();
+        };
+      });
+    }
 
     $("btnRagInsights").onclick = () => openRagInsightsModal(team, canWrite);
     $("btnTeamMembers")?.addEventListener("click", () => { state.activeView = "members"; renderShell(); });
@@ -2834,13 +3012,18 @@
   const doLogout = async () => {
     await api.logout();
     teamCache.clear();
+    mapCache.clear();
     teamReqSeq++;
     ragReqSeq++;
+    mapReqSeq++;
     state.user = null;
     state.teams = [];
     state.activeTeamId = "";
     state.activeTeamDetail = null;
     state.activeTeamRagStatus = null;
+    state.mapData = null;
+    state.mapFilterGroup = "";
+    state.mapLoading = false;
     state.teamLoading = false;
     state.ragQuery = "";
     state.ragResult = null;

@@ -950,6 +950,17 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       return true;
     }
 
+    const ragMapMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/rag\/map$/);
+    if (ragMapMatch && method === "GET") {
+      const actor = resolveAnyActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const { team, error } = collabService.getTeamRawForActor(actor, ragMapMatch[1]);
+      if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
+      const data = await ragEngine.getTeamVectorMap(team);
+      sendJson(res, 200, { ok: true, data });
+      return true;
+    }
+
     const ragReindexMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/rag\/reindex$/);
     if (ragReindexMatch && method === "POST") {
       const actor = resolveAnyActor(req);

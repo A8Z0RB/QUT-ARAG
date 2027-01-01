@@ -1593,6 +1593,285 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
     };
   }
 
+  function projectVectorsTo2D(vectors) {
+    const n = vectors.length;
+    if (n === 0) return [];
+    if (n === 1) return [{ x: 0.5, y: 0.5 }];
+    const dim = vectors[0].length;
+
+    // Mean-center the N x D matrix
+    const mean = new Float64Array(dim);
+    for (let i = 0; i < n; i++) {
+      const v = vectors[i];
+      for (let d = 0; d < dim; d++) mean[d] += v[d];
+    }
+    for (let d = 0; d < dim; d++) mean[d] /= n;
+
+    const centered = vectors.map((v) => {
+      const c = new Float64Array(dim);
+      for (let d = 0; d < dim; d++) c[d] = v[d] - mean[d];
+      return c;
+    });
+
+    // Deterministic power iteration for top-2 principal components (O(N * D) per iter, zero D*D matrix!)
+    const powerIter = (orthoVec = null) => {
+      const w = new Float64Array(dim);
+      for (let d = 0; d < dim; d++) {
+        w[d] = Math.sin((d + 1) * (orthoVec ? 2.17 : 1.13)) + 0.5;
+      }
+      const normalize = (vec) => {
+        if (orthoVec) {
+          let dot = 0;
+          for (let d = 0; d < dim; d++) dot += vec[d] * orthoVec[d];
+          for (let d = 0; d < dim; d++) vec[d] -= dot * orthoVec[d];
+        }
+        let norm = 0;
+        for (let d = 0; d < dim; d++) norm += vec[d] * vec[d];
+        norm = Math.sqrt(norm);
+        if (norm > 1e-12) {
+          for (let d = 0; d < dim; d++) vec[d] /= norm;
+        }
+        return norm;
+      };
+      normalize(w);
+      const next = new Float64Array(dim);
+      for (let iter = 0; iter < 18; iter++) {
+        next.fill(0);
+        for (let i = 0; i < n; i++) {
+          const row = centered[i];
+          let proj = 0;
+          for (let d = 0; d < dim; d++) proj += row[d] * w[d];
+          for (let d = 0; d < dim; d++) next[d] += proj * row[d];
+        }
+        if (normalize(next) <= 1e-12) break;
+        w.set(next);
+      }
+      return w;
+    };
+
+    const pc1 = powerIter(null);
+    const pc2 = powerIter(pc1);
+
+    const rawCoords = centered.map((row) => {
+      let x = 0;
+      let y = 0;
+      for (let d = 0; d < dim; d++) {
+        x += row[d] * pc1[d];
+        y += row[d] * pc2[d];
+      }
+      return { x, y };
+    });
+
+    const normalizeCoords = (coords) => {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of coords) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const spanX = maxX - minX;
+      const spanY = maxY - minY;
+      return {
+        minX,
+        minY,
+        spanX,
+        spanY,
+        points: coords.map((p, idx) => ({
+          x: spanX > 1e-9 ? 0.08 + ((p.x - minX) / spanX) * 0.84 : 0.2 + ((idx % 5) * 0.15),
+          y: spanY > 1e-9 ? 0.1 + ((p.y - minY) / spanY) * 0.8 : 0.25 + (Math.floor(idx / 5) * 0.15) % 0.5,
+        })),
+      };
+    };
+
+    const norm = normalizeCoords(rawCoords);
+    return {
+      points: norm.points,
+      projectExtra(vec) {
+        let rx = 0;
+        let ry = 0;
+        for (let d = 0; d < dim; d++) {
+          const cd = vec[d] - mean[d];
+          rx += cd * pc1[d];
+          ry += cd * pc2[d];
+        }
+        const nx = norm.spanX > 1e-9 ? 0.08 + ((rx - norm.minX) / norm.spanX) * 0.84 : 0.5;
+        const ny = norm.spanY > 1e-9 ? 0.1 + ((ry - norm.minY) / norm.spanY) * 0.8 : 0.5;
+        return {
+          x: Math.max(0.05, Math.min(0.95, nx)),
+          y: Math.max(0.07, Math.min(0.93, ny)),
+        };
+      },
+    };
+  }
+
+  function projectLexicalMds2D(rows) {
+    const n = rows.length;
+    if (n === 0) return [];
+    if (n === 1) return [{ x: 0.5, y: 0.5 }];
+    const tokenSets = rows.map((r) => {
+      try {
+        return new Set(Object.keys(JSON.parse(r.term_freq_json || "{}")));
+      } catch {
+        return new Set();
+      }
+    });
+    // Build compact N-dim similarity profile vectors and feed into 2D PCA
+    const vecs = [];
+    for (let i = 0; i < n; i++) {
+      const v = new Float64Array(n);
+      const si = tokenSets[i];
+      for (let j = 0; j < n; j++) {
+        if (i === j) { v[j] = 1; continue; }
+        const sj = tokenSets[j];
+        let inter = 0;
+        for (const t of si) if (sj.has(t)) inter++;
+        const union = si.size + sj.size - inter;
+        v[j] = union > 0 ? inter / union : 0;
+      }
+      vecs.push(v);
+    }
+    return projectVectorsTo2D(vecs).points;
+  }
+
+  async function getTeamVectorMap(team, { maxPoints = 260, includeBlindSpots = true } = {}) {
+    const cfg = getEmbeddingCfg();
+    if (!team || !team.id) {
+      return { teamId: "", mode: "empty", embeddingModel: "", totalChunks: 0, embeddedChunks: 0, points: [], blindSpots: [], groups: [] };
+    }
+    syncTeam(team);
+    const limit = Math.max(10, Math.min(400, Number(maxPoints) || 260));
+    const rows = db
+      .prepare(
+        `SELECT chunk_id, team_id, asset_id, chunk_index, section_path, title, kind, slug, folder, version, content,
+                term_freq_json, embedding_model, embedding_blob
+         FROM rag_chunks
+         WHERE team_id = ? AND kind NOT IN ('skill', 'workflow')
+         ORDER BY asset_id, chunk_index
+         LIMIT ?`
+      )
+      .all(team.id, limit);
+
+    if (!rows.length) {
+      return {
+        teamId: team.id,
+        mode: "empty",
+        embeddingModel: cfg.enabled ? cfg.model : "",
+        totalChunks: 0,
+        embeddedChunks: 0,
+        points: [],
+        blindSpots: [],
+        groups: [],
+      };
+    }
+
+    if (cfg.enabled) {
+      try {
+        await ensureChunkVectors(rows, cfg, 48);
+      } catch {}
+    }
+
+    const vecRows = rows.filter((r) => cfg.enabled && r.embedding_model === cfg.model && r.embedding_blob);
+    let coords = [];
+    let projectExtra = null;
+    let mode = "lexical_mds_2d";
+
+    if (vecRows.length >= 2 && vecRows.length === rows.length) {
+      const floatVecs = rows.map((r) => {
+        const b = Buffer.isBuffer(r.embedding_blob) ? r.embedding_blob : Buffer.from(r.embedding_blob);
+        return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+      });
+      const proj = projectVectorsTo2D(floatVecs);
+      coords = proj.points;
+      projectExtra = proj.projectExtra;
+      mode = "pca_2d";
+    } else if (vecRows.length >= 2) {
+      // Partial vectors: project vectorized chunks via PCA and place unvectorized ones near center
+      const floatVecs = vecRows.map((r) => {
+        const b = Buffer.isBuffer(r.embedding_blob) ? r.embedding_blob : Buffer.from(r.embedding_blob);
+        return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+      });
+      const proj = projectVectorsTo2D(floatVecs);
+      projectExtra = proj.projectExtra;
+      const vecCoordMap = new Map(vecRows.map((r, i) => [r.chunk_id, proj.points[i]]));
+      coords = rows.map((r, i) => vecCoordMap.get(r.chunk_id) || { x: 0.45 + ((i % 4) * 0.03), y: 0.45 + ((Math.floor(i / 4) % 4) * 0.03) });
+      mode = "pca_2d";
+    } else {
+      coords = projectLexicalMds2D(rows);
+      mode = "lexical_mds_2d";
+    }
+
+    // Group by top-level folder (or document title when in root) for calm visual legend
+    const groupCounts = new Map();
+    const points = rows.map((r, idx) => {
+      const topFolder = r.folder ? String(r.folder).split("/")[0] : "";
+      const groupKey = topFolder || r.title || "根目录";
+      groupCounts.set(groupKey, (groupCounts.get(groupKey) || 0) + 1);
+      const c = coords[idx] || { x: 0.5, y: 0.5 };
+      return {
+        chunkId: r.chunk_id,
+        assetId: r.asset_id,
+        chunkIndex: Number(r.chunk_index || 0),
+        title: r.title || "",
+        folder: r.folder || "",
+        sectionPath: r.section_path || "",
+        version: Number(r.version || 1),
+        excerpt: String(r.content || "").replace(/\s+/g, " ").trim().slice(0, 140),
+        groupKey,
+        x: Number(c.x.toFixed(4)),
+        y: Number(c.y.toFixed(4)),
+        hasVector: Boolean(cfg.enabled && r.embedding_model === cfg.model && r.embedding_blob),
+      };
+    });
+
+    const groups = [...groupCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([key, count]) => ({ key, count }));
+
+    // Optional: project top zero-hit blind-spot queries onto the exact same 2D PCA basis
+    const blindSpots = [];
+    if (includeBlindSpots && projectExtra && cfg.enabled) {
+      const zeroRows = db
+        .prepare(
+          `SELECT query, COUNT(*) AS count
+           FROM rag_search_logs
+           WHERE team_id = ? AND hit_count = 0
+           GROUP BY query
+           ORDER BY count DESC, MAX(created_at) DESC
+           LIMIT 6`
+        )
+        .all(team.id);
+      if (zeroRows.length) {
+        try {
+          const qVecs = await embedTextsCached(zeroRows.map((z) => z.query), cfg);
+          for (let i = 0; i < zeroRows.length; i++) {
+            const vb = qVecs[i];
+            if (!vb) continue;
+            const f32 = new Float32Array(vb.buffer, vb.byteOffset, vb.byteLength / 4);
+            const pt = projectExtra(f32);
+            blindSpots.push({
+              query: zeroRows[i].query,
+              count: Number(zeroRows[i].count || 1),
+              x: Number(pt.x.toFixed(4)),
+              y: Number(pt.y.toFixed(4)),
+            });
+          }
+        } catch {}
+      }
+    }
+
+    return {
+      teamId: team.id,
+      mode,
+      embeddingModel: cfg.enabled ? cfg.model : "",
+      totalChunks: rows.length,
+      embeddedChunks: vecRows.length,
+      points,
+      blindSpots,
+      groups,
+    };
+  }
+
   function close() {
     try { db.close(); } catch {}
   }
@@ -1602,6 +1881,7 @@ export function createRagEngine({ dataDir, embeddingConfig = null, rerankConfig 
     warmTeamVectors,
     searchTeams,
     findAssetConflicts,
+    getTeamVectorMap,
     getTeamSearchInsights,
     close,
     dbPath,

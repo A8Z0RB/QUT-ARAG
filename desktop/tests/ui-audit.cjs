@@ -226,6 +226,34 @@ function startMockServer() {
         },
       });
     }
+    if (url.pathname.endsWith("/rag/map")) {
+      return send(200, {
+        teamId: url.pathname.includes(stdTeam.id) ? stdTeam.id : team.id,
+        mode: "pca_2d",
+        embeddingModel: "BAAI/bge-m3",
+        totalChunks: 9,
+        embeddedChunks: 9,
+        points: [
+          { chunkId: "c1", assetId: "a2", chunkIndex: 0, title: "CAD图层线宽基线", folder: "01_制图规范", sectionPath: "墙体与柱网图层", version: 2, excerpt: "A-WALL 承重墙线宽 0.35mm，S-COL 结构柱线宽 0.35mm。", groupKey: "01_制图规范", x: 0.19, y: 0.74, hasVector: true },
+          { chunkId: "c2", assetId: "a2", chunkIndex: 1, title: "CAD图层线宽基线", folder: "01_制图规范", sectionPath: "门窗与家具线宽", version: 2, excerpt: "A-DOOR 线宽 0.18mm，A-FURN 配景线宽 0.13mm。", groupKey: "01_制图规范", x: 0.25, y: 0.68, hasVector: true },
+          { chunkId: "c3", assetId: "a2", chunkIndex: 2, title: "Rhino建模图层树", folder: "01_制图规范", sectionPath: "单位与公差", version: 1, excerpt: "模型统一使用毫米单位，绝对公差 0.01mm。", groupKey: "01_制图规范", x: 0.22, y: 0.80, hasVector: true },
+          { chunkId: "c4", assetId: "a3", chunkIndex: 0, title: "框架布柱与轴网模数", folder: "02_结构柱网", sectionPath: "常规柱距", version: 1, excerpt: "常规多层教学与文化建筑柱距默认 7.2m-8.4m。", groupKey: "02_结构柱网", x: 0.72, y: 0.76, hasVector: true },
+          { chunkId: "c5", assetId: "a3", chunkIndex: 1, title: "框架布柱与轴网模数", folder: "02_结构柱网", sectionPath: "大空间抽柱", version: 1, excerpt: "报告厅与主展厅允许大跨桁架无柱空间。", groupKey: "02_结构柱网", x: 0.78, y: 0.70, hasVector: true },
+          { chunkId: "c6", assetId: "a3", chunkIndex: 2, title: "框架布柱与轴网模数", folder: "02_结构柱网", sectionPath: "上下层对齐", version: 1, excerpt: "承重柱网上下层优先对齐，避免转换层。", groupKey: "02_结构柱网", x: 0.75, y: 0.63, hasVector: true },
+          { chunkId: "c7", assetId: "a4", chunkIndex: 0, title: "高频建筑尺度速查表", folder: "03_尺度规范", sectionPath: "5.5.17 疏散距离", version: 1, excerpt: "教学建筑两个安全出口间直线疏散距离不应超 35m。", groupKey: "03_尺度规范", x: 0.44, y: 0.24, hasVector: true },
+          { chunkId: "c8", assetId: "a4", chunkIndex: 1, title: "高频建筑尺度速查表", folder: "03_尺度规范", sectionPath: "楼梯梯段净宽", version: 1, excerpt: "公共建筑疏散楼梯梯段净宽不应小于 1.20m。", groupKey: "03_尺度规范", x: 0.50, y: 0.19, hasVector: true },
+          { chunkId: "c9", assetId: "a4", chunkIndex: 2, title: "高频建筑尺度速查表", folder: "03_尺度规范", sectionPath: "无障碍卫生间", version: 1, excerpt: "无障碍厕位回转直径不应小于 1.50m。", groupKey: "03_尺度规范", x: 0.41, y: 0.30, hasVector: true },
+        ],
+        blindSpots: [
+          { query: "地下车库坡道坡度", count: 3, x: 0.84, y: 0.25 },
+        ],
+        groups: [
+          { key: "01_制图规范", count: 3 },
+          { key: "02_结构柱网", count: 3 },
+          { key: "03_尺度规范", count: 3 },
+        ],
+      });
+    }
     if (url.pathname === `/api/collab/teams/${team.id}/rag/insights`) {
       return send(200, {
         teamId: team.id,
@@ -452,6 +480,18 @@ async function snap(win, name) {
   await win.webContents.executeJavaScript(`document.getElementById("btnSyncAllSkills").click();`);
   await delay(400);
   assert.ok(fs.existsSync(path.join(tmpHome, ".agents", "skills", "standard-drawing-guard", "SKILL.md")), "Bulk Skill sync did not write SKILL.md");
+
+  // 7. 2D Vector Semantic Map view
+  await win.webContents.executeJavaScript(`document.querySelector('[data-lib-tab="map"]').click();`);
+  await delay(450);
+  const mapCheck = await win.webContents.executeJavaScript(`({
+    dots: document.querySelectorAll('.vmap-dot').length,
+    gaps: document.querySelectorAll('.vmap-gap').length
+  })`);
+  assert.equal(mapCheck.dots, 9, "12-semantic-map: expected 9 projected chunk dots");
+  assert.equal(mapCheck.gaps, 1, "12-semantic-map: expected 1 projected blind-spot marker");
+  await auditViewport(win, "12-semantic-map");
+  await snap(win, "12-semantic-map.png");
 
   console.log("SIDEBAR_UI_PASSED");
   server.close();

@@ -1124,3 +1124,65 @@ test("Auto-normalization converts raw uploads into unified YAML+table Markdown, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("getTeamVectorMap projects 1024D chunk vectors & blind spots to 2D PCA coordinates and falls back to lexical MDS", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cocollab-vmap-test-"));
+  const mockFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const data = body.input.map((txt, index) => {
+      let vec = [0.1, 0.1, 0.9, 0.1];
+      if (/图层|线宽|A-WALL/.test(txt)) vec = [0.95, 0.1, 0.05, 0.05];
+      else if (/柱网|柱距|布柱/.test(txt)) vec = [0.05, 0.95, 0.05, 0.05];
+      else if (/疏散|楼梯|走道/.test(txt)) vec = [0.05, 0.05, 0.05, 0.95];
+      return { index, embedding: vec };
+    });
+    return { ok: true, status: 200, json: async () => ({ data }) };
+  };
+
+  const engine = createRagEngine({
+    dataDir: dir,
+    embeddingConfig: { baseUrl: "https://mock.embed/v1", apiKey: "test-key", model: "BAAI/bge-m3" },
+    rerankConfig: { enabled: false },
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    const team = {
+      id: "t-map",
+      name: "公共标准库",
+      assets: [
+        { id: "m1", kind: "doc", folder: "01_制图规范", title: "图层线宽表", version: 1, content: "# 图层\n\nA-WALL 承重墙线宽 0.35mm。" },
+        { id: "m2", kind: "doc", folder: "02_结构柱网", title: "布柱模数基线", version: 1, content: "# 柱网\n\n常规框架柱距 7.2m-8.4m。" },
+        { id: "m3", kind: "doc", folder: "03_安全疏散", title: "楼梯疏散宽度", version: 1, content: "# 疏散\n\n公共建筑楼梯梯段净宽 1.20m。" },
+      ],
+    };
+
+    // Record a 0-hit blind spot query so it gets projected onto the map too
+    await engine.searchTeams([team], { query: "地下车库坡道坡度", source: "mcp" });
+
+    const mapData = await engine.getTeamVectorMap(team);
+    assert.equal(mapData.mode, "pca_2d");
+    assert.equal(mapData.points.length, 3);
+    for (const p of mapData.points) {
+      assert.ok(p.x >= 0 && p.x <= 1, `x out of bounds: ${p.x}`);
+      assert.ok(p.y >= 0 && p.y <= 1, `y out of bounds: ${p.y}`);
+      assert.equal(p.hasVector, true);
+    }
+    assert.equal(mapData.groups.length, 3);
+    assert.equal(mapData.blindSpots.length, 1);
+    assert.equal(mapData.blindSpots[0].query, "地下车库坡道坡度");
+
+    // Lexical MDS fallback when no embedding API key is configured
+    const bm25Engine = createRagEngine({ dataDir: dir, embeddingConfig: { apiKey: "" } });
+    try {
+      const mdsData = await bm25Engine.getTeamVectorMap(team);
+      assert.equal(mdsData.mode, "lexical_mds_2d");
+      assert.equal(mdsData.points.length, 3);
+    } finally {
+      bm25Engine.close();
+    }
+  } finally {
+    engine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

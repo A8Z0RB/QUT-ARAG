@@ -984,6 +984,124 @@ button, .list-row, .rag-hit, .nav-row, input, textarea, select {
 @media (prefers-reduced-motion: reduce) {
   .skel, .icon-btn.is-spinning svg { animation: none; }
 }
+
+/* ---- 2D Vector Semantic Map (Alpine Silver × Pure Graphite) ---- */
+.vmap-card {
+  background: var(--cc-surface);
+  border: 1px solid var(--cc-line-1);
+  border-radius: var(--cc-r-md);
+  overflow: hidden;
+}
+.vmap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--cc-line-1);
+}
+.vmap-stage {
+  background: #141416;
+  padding: 8px 12px;
+}
+.vmap-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 360px;
+}
+.vmap-axis {
+  stroke: rgba(255, 255, 255, 0.05);
+  stroke-width: 1;
+}
+.vmap-ring {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.04);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+.vmap-dot {
+  cursor: pointer;
+  opacity: 0.88;
+  stroke: rgba(18, 18, 19, 0.85);
+  stroke-width: 1.2;
+  transition: r 140ms ease, opacity 140ms ease, stroke-width 140ms ease;
+}
+.vmap-dot:hover {
+  r: 8;
+  opacity: 1;
+  stroke: var(--cc-silver);
+  stroke-width: 2;
+}
+.vmap-dot.sibling {
+  opacity: 1;
+  stroke: rgba(220, 228, 238, 0.6);
+  stroke-width: 1.6;
+}
+.vmap-dot.dimmed {
+  opacity: 0.16;
+}
+.vmap-gap {
+  cursor: pointer;
+  fill: rgba(217, 168, 108, 0.1);
+  stroke: #D9A86C;
+  stroke-width: 1.5;
+  stroke-dasharray: 3 2;
+  transition: r 140ms ease;
+}
+.vmap-gap:hover {
+  r: 9;
+}
+.vmap-inspect {
+  min-height: 54px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--cc-line-1);
+  background: var(--cc-subtle);
+}
+.vmap-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--cc-line-1);
+}
+.vmap-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--cc-r-pill);
+  border: 1px solid var(--cc-line-1);
+  background: transparent;
+  color: var(--cc-ink-2);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.vmap-chip:hover {
+  background: var(--cc-hover);
+  color: var(--cc-ink-1);
+}
+.vmap-chip.active {
+  background: var(--cc-elevated);
+  border-color: var(--cc-line-2);
+  color: var(--cc-ink-1);
+}
+.vmap-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.vmap-swatch-gap {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px dashed #D9A86C;
+  flex: none;
+}
 #btnInlineDl { display: none; }
 #btnBackCloud { max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: block; }
 .storage-form { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: 16px; }

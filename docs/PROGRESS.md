@@ -24,7 +24,8 @@
 - [x] **一键 MCP 接入与无感触发**：支持 Codex / Antigravity / WorkBuddy / Claude Code / Cursor / Windsurf 六大客户端，自动签发 PAT、写入配置、注入围栏式全局触发规则并自动重启客户端。
 - [x] **双层树形空间与总存储继承**：学校公共标准库（全员自动挂载 + 学生只读 + 持有全校总存储）→ 隶属设计空间（`+ 新建`、自动继承总存储与双层 RAG 联查、结课归档）。
 - [x] **默认基线 + 创意优先 + 防压缩漂移**：取消人工硬/软分类，新增 `get_compliance_checklist` 自检工具与确定性 `activeOverrides`（`设计决策备忘.md`）置顶机制，防止上下文压缩丢失同学差异化设计。
-- [x] **独立项目治理（QUT-ARAG）**：完成 `f:\api\qut-arag\` 独立工程结构、AI 记忆库文档、独立测试与 `QUT-ARAG.exe` 打包体系。
+- [x] **2D 切片语义向量地图（知识星图）**：服务端零依赖 1024D → 2D Power-Iteration PCA 投影（BM25 离线自动回退词频 MDS）+ 0 命中检索盲区同基投影；桌面端新增「语义地图」切页，每个切片为一个交互圆点，支持按组筛选、同文档关联高亮、悬停摘要与点击直达详情。
+- [x] **桌面端异步加载与 SWR 缓存**：秒开主壳 + 极地霜银骨架屏 + 空间切换 SWR 0ms 瞬切与请求竞态防护。
 - [x] **Phase A 检索精度与冲突仲裁升级**：Markdown 表格整块保留/超大表重复表头分页、建筑规范条款号章节路径标注、SiliconFlow `BAAI/bge-reranker-v2-m3` 精排与缓存回退、以及基于 `citation` + `conflictArbitrationRule` 的多资料冲突仲裁机制。
 - [x] **Phase B 图纸多模态、冲突体检、样板拉取与入库自动标准化**：上传图片自动调用 VLM（`Qwen/Qwen2.5-VL-7B-Instruct`）生成统一格式 Markdown 图注进入 Hybrid RAG；上传普通文档自动经轻量 LLM（`Qwen/Qwen2.5-7B-Instruct`）清洗为「顶部 YAML 适用场景/检索别名 + 扁平 Markdown 表格」统一格式（超长文仅补头防截断，异常降级不阻塞）；桌面端详情页统一可视化表格阅读器；详情页一键「冲突检测」；MCP `get_asset_download_url` 直连拉取二进制样板。
 
@@ -32,9 +33,9 @@
 
 ## 三、质量门禁清单
 
-- 服务端 RAG / 目录 / 双层联查 / `activeOverrides` / 表格切分 / Rerank / 冲突仲裁 / VLM 图注 / 冲突体检 / 样板拉取 / 入库自动标准化单测：`server/rag-engine.test.mjs`（17/17 通过）
+- 服务端 RAG / 目录 / 双层联查 / `activeOverrides` / 表格切分 / Rerank / 冲突仲裁 / VLM 图注 / 冲突体检 / 样板拉取 / 入库自动标准化 / 2D 语义地图单测：`server/rag-engine.test.mjs`（18/18 通过）
 - 客户端契约与 MCP 安装器单测：`desktop/tests/desktop.test.cjs`（3/3 通过）
-- Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（11 视口全部通过，主 CTA ≤ 1、零水平溢出）
+- Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（12 视口全部通过，含统一可视化表格与 2D 语义地图，主 CTA ≤ 1、零水平溢出）
 - Windows 完整性级别修复：`scripts/build-win.ps1` 打包后自动执行 `icacls .\release\win-unpacked /setintegritylevel "(OI)(CI)M" /T /Q`，避免继承 `f:\api` 的 `Low Mandatory Level` 导致 SmartScreen 拦截或 Chromium 沙箱报错。
 
 ---
