@@ -107,13 +107,17 @@
           <div class="side-head"><span>工作台</span></div>
           <div class="nav-row" id="navCloud" data-side-view="cloud"><span class="nav-row-title">云端知识库</span></div>
           <div class="nav-row" id="navMcpSetup" data-side-view="mcp"><span class="nav-row-title">MCP 接入</span></div>
+          <div class="nav-row" id="navRoles" data-side-view="roles" style="display:none;"><span class="nav-row-title">角色权限</span></div>
           <div class="nav-row" id="navStorage" data-side-view="storage"><span class="nav-row-title">总存储设置</span></div>
         </div>
 
         <div class="side-footer">
           <div style="min-width:0;">
             <div id="sideUserName" class="nav-row-title" style="font-weight:500;">—</div>
-            <div class="micro">快捷键 Alt+Shift+T</div>
+            <div id="sideUserRoleLine" class="side-role-line">
+              <span id="sideUserRole" class="micro">学生</span>
+              <button type="button" id="btnRedeemTeacher" class="role-link" style="display:none;" title="输入管理员发放的教师认证码升级为教师身份">教师认证</button>
+            </div>
           </div>
           <button type="button" id="btnLogout" class="btn ghost sm">退出</button>
         </div>

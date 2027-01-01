@@ -1,6 +1,6 @@
 # QUT-ARAG · 项目进度与线上状态（Progress & Ops）
 
-> 最后更新：2026-12-30
+> 最后更新：2027-01-01
 
 ## 一、线上生产环境状态
 
@@ -28,14 +28,16 @@
 - [x] **桌面端异步加载与 SWR 缓存**：秒开主壳 + 极地霜银骨架屏 + 空间切换 SWR 0ms 瞬切与请求竞态防护。
 - [x] **Phase A 检索精度与冲突仲裁升级**：Markdown 表格整块保留/超大表重复表头分页、建筑规范条款号章节路径标注、SiliconFlow `BAAI/bge-reranker-v2-m3` 精排与缓存回退、以及基于 `citation` + `conflictArbitrationRule` 的多资料冲突仲裁机制。
 - [x] **Phase B 图纸多模态、冲突体检、样板拉取与入库自动标准化**：上传图片自动调用 VLM（`Qwen/Qwen2.5-VL-7B-Instruct`）生成统一格式 Markdown 图注进入 Hybrid RAG；上传普通文档自动经轻量 LLM（`Qwen/Qwen2.5-7B-Instruct`）清洗为「顶部 YAML 适用场景/检索别名 + 扁平 Markdown 表格」统一格式（超长文仅补头防截断，异常降级不阻塞）；桌面端详情页统一可视化表格阅读器；详情页一键「冲突检测」；MCP `get_asset_download_url` 直连拉取二进制样板。
+- [x] **三角色权限组与课程只读空间（RBAC）**：落地管理员 / 教师 / 学生三种全局角色与 `standard / course / personal` 三类空间；新增教师认证码（`TCH-XXXXXXXX`）自助升级与管理员「角色权限」面板；课程空间对学生纯只读，MCP 检索自动三层联合并按「个人空间 > 课程空间 > 公共标准库」裁决。
 
 ---
 
 ## 三、质量门禁清单
 
 - 服务端 RAG / 目录 / 双层联查 / `activeOverrides` / 表格切分 / Rerank / 冲突仲裁 / VLM 图注 / 冲突体检 / 样板拉取 / 入库自动标准化 / 2D 语义地图单测：`server/rag-engine.test.mjs`（18/18 通过）
+- 服务端协作与三角色 RBAC 权限矩阵单测：`compose/client-bff/collab.test.mjs` + `rbac.test.mjs`（17/17 通过）
 - 客户端契约与 MCP 安装器单测：`desktop/tests/desktop.test.cjs`（3/3 通过）
-- Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（12 视口全部通过，含统一可视化表格与 2D 语义地图，主 CTA ≤ 1、零水平溢出）
+- Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（13 视口全部通过，含统一可视化表格、2D 语义地图与管理员「角色权限」页，主 CTA ≤ 1、零水平溢出）
 - Windows 完整性级别修复：`scripts/build-win.ps1` 打包后自动执行 `icacls .\release\win-unpacked /setintegritylevel "(OI)(CI)M" /T /Q`，避免继承 `f:\api` 的 `Low Mandatory Level` 导致 SmartScreen 拦截或 Chromium 沙箱报错。
 
 ---

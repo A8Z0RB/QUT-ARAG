@@ -51,8 +51,11 @@
     skillTargets: ["universal"],
     skillTargetCatalog: [],
     localSkills: [],
-    activeView: "cloud", // "cloud" | "storage" | "mcp" | "members" | "asset_detail"
+    activeView: "cloud", // "cloud" | "storage" | "mcp" | "roles" | "members" | "asset_detail"
     activeLibraryTab: "files", // "files" | "skills"
+    rolesLoading: false,
+    adminUsers: [],
+    adminRoleInvites: [],
     currentFolder: "",
     sortBy: "updated", // "updated" | "name"
     selectMode: false,
@@ -405,6 +408,38 @@
   let ragReqSeq = 0;
   let mcpReqSeq = 0;
   let mapReqSeq = 0;
+  let rolesReqSeq = 0;
+
+  function getUserGlobalRole() {
+    if (state.user?.globalRole) return state.user.globalRole;
+    if (state.user?.isPlatformAdmin) return "admin";
+    return "student";
+  }
+
+  function getGlobalRoleLabel(role) {
+    if (role === "admin") return "管理员";
+    if (role === "teacher") return "教师";
+    return "学生";
+  }
+
+  async function refreshAdminRoles() {
+    if (getUserGlobalRole() !== "admin") return;
+    const seq = ++rolesReqSeq;
+    state.rolesLoading = true;
+    try {
+      const res = await api.apiCall("/api/collab/admin/users");
+      if (seq !== rolesReqSeq) return;
+      state.adminUsers = res.users || [];
+      state.adminRoleInvites = res.roleInvites || [];
+    } catch (err) {
+      if (seq === rolesReqSeq) showToast(err);
+    } finally {
+      if (seq === rolesReqSeq) {
+        state.rolesLoading = false;
+        if (state.activeView === "roles" && state.user) renderMainContent();
+      }
+    }
+  }
 
   const MAP_PALETTE = ["#DCE4EE", "#7FA6C9", "#8BB89E", "#C9B38C", "#A49DC4", "#C9968B"];
 
@@ -656,18 +691,23 @@
     $("authView").style.display = "none";
     $("mainShell").style.display = "flex";
     const displayName = state.user?.displayName || state.user?.username || "—";
+    const globalRole = getUserGlobalRole();
+    const isSysAdmin = globalRole === "admin";
+    const isStudent = globalRole === "student";
     $("sideUserName").textContent = displayName;
+    if ($("sideUserRole")) $("sideUserRole").textContent = getGlobalRoleLabel(globalRole);
+    if ($("btnRedeemTeacher")) $("btnRedeemTeacher").style.display = isStudent ? "" : "none";
 
     const stdSpaces = state.teams.filter((t) => Boolean(t.isStandardLibrary));
     const studioSpaces = state.teams.filter((t) => !t.isStandardLibrary);
     const primaryStd = stdSpaces[0] || null;
 
-    // Show Global Storage config tab ONLY to platform admin or space admin when no inherited storage hides it
-    const activeSummary = state.teams.find((t) => t.id === state.activeTeamId) || state.activeTeamDetail;
-    const canManageStorage = Boolean(
-      state.user?.isPlatformAdmin ||
-      (activeSummary && activeSummary.isAdmin && (!activeSummary.storage?.inherited || activeSummary.isStandardLibrary))
-    );
+    // Show Role Governance & Global Storage tabs ONLY to system admin
+    if ($("navRoles")) $("navRoles").style.display = isSysAdmin ? "" : "none";
+    if (!isSysAdmin && state.activeView === "roles") {
+      state.activeView = "cloud";
+    }
+    const canManageStorage = isSysAdmin;
     if ($("navStorage")) $("navStorage").style.display = canManageStorage ? "" : "none";
     if (!canManageStorage && state.activeView === "storage") {
       state.activeView = "cloud";
@@ -753,9 +793,15 @@
       teamHost.innerHTML = studioSpaces
         .map((t) => {
           const active = t.id === state.activeTeamId;
+          const isCourse = t.studioKind === "course";
+          const rightMeta = t.archived
+            ? "已归档"
+            : isCourse
+            ? (t.canWrite ? "课程" : "课程·只读")
+            : `${t.assetCount || 0} 条`;
           return `<div class="nav-row ${active ? "active" : ""}" data-side-team="${esc(t.id)}">
             <span class="nav-row-title">${esc(t.name)}</span>
-            <span class="micro tabular">${t.archived ? "已归档" : `${t.assetCount || 0} 条`}</span>
+            <span class="micro tabular">${rightMeta}</span>
           </div>`;
         })
         .join("");
@@ -773,6 +819,8 @@
       renderTeamStorageView(host);
     } else if (state.activeView === "mcp") {
       renderMcpSetupView(host);
+    } else if (state.activeView === "roles") {
+      renderRolesView(host);
     } else if (state.activeView === "members") {
       renderMembersView(host);
     } else if (state.activeView === "asset_detail") {
@@ -864,8 +912,17 @@
       : "";
     const storageSummary = team.storage?.configured ? ` · ${getStorageProviderLabel(team.storage)}` : "";
     const isStandard = Boolean(team.isStandardLibrary);
-    const isAdmin = Boolean(team.isAdmin || team.role === "owner" || team.role === "admin");
-    const canWrite = team.canWrite !== undefined ? Boolean(team.canWrite) : !team.archived && (!isStandard || isAdmin);
+    const isCourse = !isStandard && team.studioKind === "course";
+    const globalRole = getUserGlobalRole();
+    const isSysAdmin = globalRole === "admin";
+    const isTeacher = globalRole === "teacher";
+    const isAdmin = Boolean(team.isAdmin || (isStandard ? isSysAdmin : team.role === "owner" || team.role === "admin"));
+    const canWrite = team.canWrite !== undefined
+      ? Boolean(team.canWrite)
+      : !team.archived && (isStandard ? isSysAdmin : isCourse ? isAdmin || isSysAdmin : true);
+    const canViewInsights = team.canViewInsights !== undefined
+      ? Boolean(team.canViewInsights)
+      : isSysAdmin || (isStandard && isTeacher) || (!isStandard && (isAdmin || canWrite));
     if (!canWrite && state.selectMode) {
       state.selectMode = false;
       state.selectedAssetIds = [];
@@ -1012,7 +1069,7 @@
               })
               .join("")}
           </div>
-          ${canWrite ? `<span class="micro hide-drawer">可直接拖入文件或文件夹上传</span>` : `<span class="micro hide-drawer">全员只读标准底座</span>`}
+          ${canWrite ? `<span class="micro hide-drawer">可直接拖入文件或文件夹上传</span>` : `<span class="micro hide-drawer">${isCourse ? "课程空间只读，个人资料请传至个人设计空间" : "全员只读标准底座"}</span>`}
         </div>
       `;
     };
@@ -1119,6 +1176,8 @@
 
     const headerSub = isStandard
       ? `公共标准库${canWrite ? " · 管理员" : " · 只读"}${ragSummary}${esc(storageSummary)}`
+      : isCourse
+      ? `课程空间${team.archived ? " · 已归档" : canWrite ? " · 授课管理" : " · 只读"} · ${team.memberCount || (team.members || []).length} 人${ragSummary}${esc(storageSummary)}`
       : `${team.archived ? "已结课归档 · 只读" : `${team.memberCount || (team.members || []).length} 位成员`}${ragSummary}${esc(storageSummary)}`;
     const syncAllLabel = skillsNeedingSync.length > 0 && skillsNeedingSync.length < skillAssets.length
       ? `更新 ${skillsNeedingSync.length} 项`
@@ -1131,8 +1190,8 @@
           <div class="micro tabular">${headerSub}</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" id="btnRagInsights" class="btn ghost sm" title="查看检索日志、知识盲区并运行 20 题黄金评测">检索评测</button>
-          ${!isStandard || isAdmin ? `<button type="button" id="btnTeamMembers" class="btn ghost sm">${isStandard ? "管理" : "成员"}</button>` : ""}
+          ${canViewInsights ? `<button type="button" id="btnRagInsights" class="btn ghost sm" title="查看检索日志、知识盲区与评测">检索评测</button>` : ""}
+          ${(!isStandard && (!isCourse || isAdmin)) || (isStandard && isAdmin) ? `<button type="button" id="btnTeamMembers" class="btn ghost sm">${isStandard ? "管理" : "成员"}</button>` : ""}
           ${canWrite ? `<button type="button" id="btnNewAsset" class="btn primary sm">上传</button>` : ""}
         </div>
       </div>
@@ -1271,7 +1330,7 @@
       });
     }
 
-    $("btnRagInsights").onclick = () => openRagInsightsModal(team, canWrite);
+    $("btnRagInsights")?.addEventListener("click", () => openRagInsightsModal(team, canWrite));
     $("btnTeamMembers")?.addEventListener("click", () => { state.activeView = "members"; renderShell(); });
     $("btnNewAsset")?.addEventListener("click", () => openAssetEditorModal({ team, defaultTab: isFilesTab ? "file" : "skill" }));
     $("btnSyncAllSkills")?.addEventListener("click", async () => {
@@ -1528,8 +1587,11 @@
       renderMainContent();
       return;
     }
-    const isAdmin = Boolean(team.isAdmin || team.role === "owner" || team.role === "admin");
-    const canWrite = team.canWrite !== undefined ? Boolean(team.canWrite) : !team.archived && (!team.isStandardLibrary || isAdmin);
+    const globalRole = getUserGlobalRole();
+    const isSysAdmin = globalRole === "admin";
+    const isAdmin = Boolean(team.isAdmin || (team.isStandardLibrary ? isSysAdmin : team.role === "owner" || team.role === "admin"));
+    const canWrite = team.canWrite !== undefined ? Boolean(team.canWrite) : !team.archived && (!team.isStandardLibrary || isSysAdmin);
+    const canCheckConflicts = team.canCheckConflicts !== undefined ? Boolean(team.canCheckConflicts) : isSysAdmin || globalRole === "teacher" || canWrite;
     const canDelete = canWrite && (isAdmin || String(asset.authorUid || "") === String(state.user?.uid || ""));
     const isSkill = asset.kind === "skill" || asset.kind === "workflow";
     const hasFile = Boolean(asset.fileMeta?.objectKey);
@@ -1543,7 +1605,7 @@
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           ${isSkill ? `<button type="button" id="btnDetailPull" class="btn ${!canWrite ? "primary" : ""} sm">${pulledLocally ? "重新拉取" : "拉取"}</button>` : ""}
-          ${!isSkill ? `<button type="button" id="btnCheckConflicts" class="btn ghost sm" title="对比库内其他资料，排查数值或画法潜在出入">冲突检测</button>` : ""}
+          ${!isSkill && canCheckConflicts ? `<button type="button" id="btnCheckConflicts" class="btn ghost sm" title="对比库内其他资料，排查数值或画法潜在出入">冲突检测</button>` : ""}
           ${!isSkill && canWrite ? `<button type="button" id="btnToggleChecklist" class="btn ghost sm" title="标记后，AI 在交付成果前会自动对照此文档逐项自检">${asset.isChecklist ? "取消自检表" : "设为自检表"}</button>` : ""}
           ${!isSkill && canWrite ? `<button type="button" id="btnDetailMove" class="btn ghost sm">移动</button>` : ""}
           ${hasFile ? `<button type="button" id="btnDetailDlFile" class="btn ${!canWrite && !isSkill ? "primary" : ""} sm">下载原件</button>` : `<button type="button" id="btnDetailDlMd" class="btn ghost sm">下载文档</button>`}
@@ -2132,6 +2194,221 @@
     });
   }
 
+  // ---- VIEW 4.5: Admin Role & Permission Governance ----
+  function renderRolesView(host) {
+    const isSysAdmin = getUserGlobalRole() === "admin";
+    if (!isSysAdmin) {
+      host.innerHTML = `<div class="empty-state">仅系统管理员可访问角色与权限管理。</div>`;
+      return;
+    }
+    const users = state.adminUsers || [];
+    const invites = state.adminRoleInvites || [];
+    const adminCnt = users.filter((u) => u.globalRole === "admin").length;
+    const teacherCnt = users.filter((u) => u.globalRole === "teacher").length;
+    const studentCnt = users.filter((u) => u.globalRole === "student").length;
+
+    host.innerHTML = `
+      <div class="section-bar">
+        <div style="min-width:0;">
+          <h2 class="page-title">角色权限</h2>
+          <div class="micro tabular">管理员 ${adminCnt} · 教师 ${teacherCnt} · 学生 ${studentCnt}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="btnRefreshRoles" class="btn ghost sm">${state.rolesLoading ? "加载中…" : "刷新"}</button>
+          <button type="button" id="btnNewTeacherCode" class="btn primary sm">生成教师码</button>
+        </div>
+      </div>
+
+      <div class="section-bar" style="margin-bottom:8px;">
+        <span style="font-weight:600;font-size:13px;">账号角色分配</span>
+        <span class="micro">管理员可维护公共标准库 · 教师可建课程空间 · 学生默认只读课程并可自建个人空间</span>
+      </div>
+
+      ${
+        state.rolesLoading && !users.length
+          ? `<div class="list-box" style="margin-bottom:16px;">${[0, 1, 2].map(() => `<div class="list-row" style="cursor:default;"><div class="row-main"><div class="skel skel-title"></div><div class="skel skel-sub"></div></div><div class="skel skel-pill"></div></div>`).join("")}</div>`
+          : `<div class="list-box" style="margin-bottom:16px;">
+              ${
+                !users.length
+                  ? `<div class="empty-state">暂无已登录账号记录。</div>`
+                  : users
+                      .map((u) => {
+                        const isSelf = String(u.uid) === String(state.user?.uid || "");
+                        const locked = Boolean(u.isBootstrapAdmin || isSelf);
+                        return `<div class="list-row" style="cursor:default;">
+                          <div class="row-main">
+                            <div class="row-title">
+                              <span>${esc(u.displayName)}</span>
+                              <span class="micro tabular">UID ${esc(u.uid)}${u.isBootstrapAdmin ? " · 初始管理员" : isSelf ? " · 当前账号" : ""}</span>
+                            </div>
+                            <div class="row-sub tabular">${u.school ? `${esc(u.school)} · ` : ""}已加入 ${u.teamCount || 0} 个空间 · 更新于 ${fmtDate(u.updatedAt)}</div>
+                          </div>
+                          <div class="row-right">
+                            <select class="role-select" data-user-role="${esc(u.uid)}" aria-label="设置 ${esc(u.displayName)} 的角色" ${locked ? "disabled" : ""}>
+                              <option value="admin" ${u.globalRole === "admin" ? "selected" : ""}>管理员</option>
+                              <option value="teacher" ${u.globalRole === "teacher" ? "selected" : ""}>教师</option>
+                              <option value="student" ${u.globalRole === "student" ? "selected" : ""}>学生</option>
+                            </select>
+                          </div>
+                        </div>`;
+                      })
+                      .join("")
+              }
+            </div>`
+      }
+
+      <div class="section-bar" style="margin-bottom:8px;">
+        <span style="font-weight:600;font-size:13px;">教师认证码</span>
+        <span class="micro tabular">${invites.length} 个有效</span>
+      </div>
+      <div class="list-box">
+        ${
+          !invites.length
+            ? `<div class="empty-state">暂无教师认证码。点击右上角「生成教师码」，教师输入即可自助升级身份。</div>`
+            : invites
+                .map(
+                  (inv) => `<div class="list-row" style="cursor:default;">
+                    <div class="row-main">
+                      <div class="row-title">
+                        <span class="mono">${esc(inv.code)}</span>
+                        <span class="micro">${esc(inv.label || "教师认证码")}</span>
+                      </div>
+                      <div class="row-sub tabular">已用 ${inv.usedCount}/${inv.maxUses} 次 · ${inv.expired ? "已过期" : `截止 ${fmtDate(inv.expiresAt)}`}</div>
+                    </div>
+                    <div class="row-right">
+                      <button type="button" class="btn sm" data-copy-tcode="${esc(inv.code)}">复制</button>
+                      <button type="button" class="btn ghost sm" style="color:var(--cc-err);" data-revoke-tcode="${esc(inv.id)}">作废</button>
+                    </div>
+                  </div>`
+                )
+                .join("")
+        }
+      </div>
+    `;
+
+    $("btnRefreshRoles")?.addEventListener("click", () => refreshAdminRoles());
+    $("btnNewTeacherCode")?.addEventListener("click", () => {
+      openModal({
+        title: "生成教师认证码",
+        bodyHtml: `
+          <div class="field">
+            <label class="field-label" for="tcLabel">备注</label>
+            <input id="tcLabel" type="text" value="建筑学院教师认证" />
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label class="field-label" for="tcMax">可用人数</label>
+              <input id="tcMax" type="number" min="1" max="500" value="30" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="tcDays">有效天数</label>
+              <input id="tcDays" type="number" min="1" max="365" value="30" />
+            </div>
+          </div>
+        `,
+        footHtml: `
+          <button type="button" class="btn ghost" id="tcCancel">取消</button>
+          <button type="button" class="btn primary" id="tcCreate">生成</button>
+        `,
+        onMount: (body, foot) => {
+          foot.querySelector("#tcCancel").onclick = closeModal;
+          foot.querySelector("#tcCreate").onclick = async () => {
+            try {
+              const res = await api.apiCall("/api/collab/admin/role-invites", "POST", {
+                label: body.querySelector("#tcLabel").value.trim(),
+                maxUses: Number(body.querySelector("#tcMax").value || 30),
+                expiresInDays: Number(body.querySelector("#tcDays").value || 30),
+              });
+              closeModal();
+              if (res?.invite?.code) {
+                await api.copyText(res.invite.code);
+                showToast(`已生成并复制教师码：${res.invite.code}`);
+              } else {
+                showToast("已生成教师认证码");
+              }
+              await refreshAdminRoles();
+            } catch (err) {
+              showToast(err);
+            }
+          };
+        },
+      });
+    });
+
+    host.querySelectorAll("[data-user-role]").forEach((sel) => {
+      sel.onchange = async () => {
+        const uid = sel.dataset.userRole;
+        const role = sel.value;
+        sel.disabled = true;
+        try {
+          await api.apiCall(`/api/collab/admin/users/${encodeURIComponent(uid)}/role`, "POST", { role });
+          showToast(`已调整为${getGlobalRoleLabel(role)}`);
+          await refreshAdminRoles();
+        } catch (err) {
+          showToast(err);
+          await refreshAdminRoles();
+        }
+      };
+    });
+
+    host.querySelectorAll("[data-copy-tcode]").forEach((btn) => {
+      btn.onclick = async () => {
+        await api.copyText(btn.dataset.copyTcode);
+        showToast("认证码已复制");
+      };
+    });
+
+    host.querySelectorAll("[data-revoke-tcode]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api.apiCall(`/api/collab/admin/role-invites/${btn.dataset.revokeTcode}/revoke`, "POST", {});
+          showToast("认证码已作废");
+          await refreshAdminRoles();
+        } catch (err) {
+          showToast(err);
+        }
+      };
+    });
+  }
+
+  function openRedeemTeacherModal() {
+    openModal({
+      title: "教师身份认证",
+      bodyHtml: `
+        <div class="micro" style="margin-bottom:12px;">输入管理员发放的教师认证码，验证通过后即可创建面向班级的只读课程设计空间。</div>
+        <div class="field">
+          <label class="field-label" for="redeemCodeInput">教师认证码</label>
+          <input id="redeemCodeInput" type="text" />
+        </div>
+      `,
+      footHtml: `
+        <button type="button" class="btn ghost" id="rdCancel">取消</button>
+        <button type="button" class="btn primary" id="rdSubmit">验证升级</button>
+      `,
+      onMount: (body, foot) => {
+        const inp = body.querySelector("#redeemCodeInput");
+        setTimeout(() => inp?.focus(), 30);
+        foot.querySelector("#rdCancel").onclick = closeModal;
+        const submit = async () => {
+          const code = inp.value.trim();
+          if (!code) return showToast("请输入教师认证码");
+          try {
+            const res = await api.apiCall("/api/collab/roles/redeem-code", "POST", { code });
+            closeModal();
+            await loadAllData();
+            showToast(res.message || "已升级为教师身份");
+          } catch (err) {
+            showToast(err);
+          }
+        };
+        foot.querySelector("#rdSubmit").onclick = submit;
+        inp.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") submit();
+        });
+      },
+    });
+  }
+
   // ---- VIEW 5: Members, Space Settings & Standard Library Controls ----
   function renderMembersView(host) {
     const team = state.activeTeamDetail;
@@ -2160,7 +2437,7 @@
                 <div class="row-sub tabular">加入于 ${fmtDate(m.joinedAt)}</div>
               </div>
               <div class="row-right">
-                <span class="micro">${m.role === "owner" ? "负责人" : m.role === "admin" ? "管理员" : "成员"}</span>
+                <span class="micro">${m.globalRoleLabel ? `${esc(m.globalRoleLabel)} · ` : ""}${m.role === "owner" ? "负责人" : m.role === "admin" ? "管理" : team.studioKind === "course" ? "只读" : "成员"}</span>
               </div>
             </div>`
           )
@@ -2277,12 +2554,25 @@
   // ---- Modals ----
   function openCreateOrJoinTeamModal() {
     const primaryStd = state.teams.find((t) => Boolean(t.isStandardLibrary));
+    const canCreateCourse = getUserGlobalRole() === "admin" || getUserGlobalRole() === "teacher";
+    let selectedKind = canCreateCourse ? "course" : "personal";
     openModal({
       title: "新建或加入设计空间",
       bodyHtml: `
         ${primaryStd ? `<div class="micro" style="margin-bottom:12px;">隶属于「${esc(primaryStd.name)}」，自动继承全校总存储与标准规范联查。</div>` : ""}
+        ${
+          canCreateCourse
+            ? `<div class="field">
+                <label class="field-label">空间类型</label>
+                <div class="seg" role="tablist" style="width:100%;">
+                  <button type="button" class="seg-btn active" data-skind="course" style="flex:1;">课程空间（学生只读）</button>
+                  <button type="button" class="seg-btn" data-skind="personal" style="flex:1;">个人/小组空间</button>
+                </div>
+              </div>`
+            : ""
+        }
         <div class="field">
-          <label class="field-label" for="newTeamName">新建设计空间名称</label>
+          <label class="field-label" for="newTeamName">新建空间名称</label>
           <input id="newTeamName" type="text" />
         </div>
         <div class="field">
@@ -2291,7 +2581,7 @@
         </div>
         <hr style="border:0;border-top:1px solid var(--cc-line-1);margin:16px 0;" />
         <div class="field">
-          <label class="field-label">通过邀请码加入小组设计空间</label>
+          <label class="field-label">通过邀请码加入课程或小组空间</label>
           <div class="row-flex">
             <input id="joinCode" type="text" />
             <button type="button" id="btnJoinTeam" class="btn sm">加入</button>
@@ -2303,6 +2593,12 @@
         <button type="button" class="btn primary" id="tCreate">新建空间</button>
       `,
       onMount: (body, foot) => {
+        body.querySelectorAll("[data-skind]").forEach((btn) => {
+          btn.onclick = () => {
+            selectedKind = btn.dataset.skind || "personal";
+            body.querySelectorAll("[data-skind]").forEach((b) => b.classList.toggle("active", b === btn));
+          };
+        });
         foot.querySelector("#tCancel").onclick = closeModal;
         body.querySelector("#btnJoinTeam").onclick = async () => {
           const code = body.querySelector("#joinCode").value.trim();
@@ -2326,13 +2622,14 @@
             const res = await api.apiCall("/api/collab/teams", "POST", {
               name,
               description,
+              studioKind: selectedKind,
               ...(primaryStd ? { parentStandardId: primaryStd.id } : {}),
             });
             state.activeTeamId = res.team.id;
             await api.setActiveTeam(state.activeTeamId);
             closeModal();
             await loadAllData();
-            showToast(`已新建设计空间「${res.team.name}」`);
+            showToast(`已新建${selectedKind === "course" ? "课程" : "设计"}空间「${res.team.name}」`);
           } catch (err) {
             showToast(err);
           }
@@ -2956,7 +3253,7 @@
             累计检索 ${data.totalSearches || 0} 次
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-            <button type="button" id="btnRunGoldenEval" class="btn sm" title="运行 20 题建筑知识库黄金检索评测">一键评测</button>
+            ${canWrite ? `<button type="button" id="btnRunGoldenEval" class="btn sm" title="运行 20 题建筑知识库黄金检索评测">一键评测</button>` : ""}
             ${canWrite && st.embeddingConfigured ? `<button type="button" id="btnWarmVecs" class="btn ghost sm">预热向量</button>` : ""}
           </div>
         </div>
@@ -3233,9 +3530,13 @@
           state.mcpLoading = false;
           if (state.activeView === "mcp" && state.user) renderMainContent();
         });
+      } else if (nextView === "roles") {
+        refreshAdminRoles();
       }
     };
   });
+
+  $("btnRedeemTeacher")?.addEventListener("click", openRedeemTeacherModal);
 
   $("btnRefreshAll").onclick = () => {
     if (state.refreshingAll) return;

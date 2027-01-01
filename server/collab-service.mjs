@@ -86,6 +86,8 @@ function scanPublicHubSafety({ title = "", description = "", content = "" } = {}
 }
 
 const VALID_KINDS = new Set(["skill", "workflow", "rule", "doc", "file", "link"]);
+const VALID_GLOBAL_ROLES = new Set(["admin", "teacher", "student"]);
+const GLOBAL_ROLE_LABELS = { admin: "管理员", teacher: "教师", student: "学生" };
 const MAX_TITLE = 80;
 const MAX_DESC = 240;
 const MAX_CONTENT = 40000;
@@ -333,10 +335,12 @@ function normalizeUserProfile(raw, uid, fallbackName = "") {
   const u = raw || {};
   const id = String(uid || u.uid || "");
   const color = AVATAR_COLORS.includes(u.avatarColor) ? u.avatarColor : defaultAvatarColor(id);
+  const globalRole = VALID_GLOBAL_ROLES.has(u.globalRole) ? u.globalRole : "student";
   return {
     uid: id,
     displayName: String(u.displayName || fallbackName || `用户#${id}`).trim().slice(0, 40) || `用户#${id}`,
     avatarColor: color,
+    globalRole,
     roleTitle: String(u.roleTitle || "").trim().slice(0, 24),
     school: String(u.school || "").trim().slice(0, MAX_SCHOOL),
     college: String(u.college || "").trim().slice(0, 40),
@@ -416,12 +420,13 @@ export function createCollabService({
           teams: parsed.teams || {},
           hubAssets: parsed.hubAssets || {},
           reports: Array.isArray(parsed.reports) ? parsed.reports : [],
+          roleInvites: Array.isArray(parsed.roleInvites) ? parsed.roleInvites : [],
         };
       }
     } catch (err) {
       console.warn("[collab] Failed to load collab-store.json:", err.message);
     }
-    return { users: {}, teams: {}, hubAssets: {}, reports: [] };
+    return { users: {}, teams: {}, hubAssets: {}, reports: [], roleInvites: [] };
   }
 
   const store = loadStore();
@@ -813,6 +818,8 @@ export function createCollabService({
         return {
           uid,
           role: m.role || "member",
+          globalRole: getUserRole(uid),
+          globalRoleLabel: GLOBAL_ROLE_LABELS[getUserRole(uid)] || "学生",
           joinedAt: m.joinedAt || 0,
           displayName: prof.displayName,
           avatarColor: prof.avatarColor,
@@ -953,8 +960,31 @@ export function createCollabService({
       .filter(Boolean)
   );
 
-  function isPlatformAdmin(uid) {
+  function isBootstrapAdmin(uid) {
     return Boolean(uid && PLATFORM_ADMIN_UIDS.has(String(uid)));
+  }
+
+  function getUserRole(uid) {
+    const id = String(uid || "");
+    if (!id) return "student";
+    if (PLATFORM_ADMIN_UIDS.has(id)) return "admin";
+    const stored = store.users[id]?.globalRole;
+    return VALID_GLOBAL_ROLES.has(stored) ? stored : "student";
+  }
+
+  function isPlatformAdmin(uid) {
+    return getUserRole(uid) === "admin";
+  }
+
+  function isTeacherOrAdmin(uid) {
+    const r = getUserRole(uid);
+    return r === "admin" || r === "teacher";
+  }
+
+  function getTeamStudioKind(team) {
+    if (!team) return "personal";
+    if (team.isStandardLibrary) return "standard";
+    return team.studioKind === "course" ? "course" : "personal";
   }
 
   function getMember(team, uid) {
@@ -968,21 +998,44 @@ export function createCollabService({
   function resolveTeamMemberAccess(team, uid) {
     if (!team || !uid) return null;
     const direct = getMember(team, uid);
-    if (direct) return direct;
     if (team.isStandardLibrary && !team.archived) {
-      return isPlatformAdmin(uid)
+      const sysAdmin = isPlatformAdmin(uid);
+      if (direct) {
+        return sysAdmin
+          ? { ...direct, role: direct.role === "owner" ? "owner" : "admin" }
+          : { ...direct, role: "viewer" };
+      }
+      return sysAdmin
         ? { uid: String(uid), displayName: resolveLiveName(uid), role: "admin", virtual: true }
         : { uid: String(uid), displayName: resolveLiveName(uid), role: "viewer", virtual: true };
     }
+    if (direct) return direct;
     return null;
   }
 
   function canWriteTeam(team, member, uid) {
     if (!team) return { ok: false, code: "NOT_FOUND", error: "空间不存在" };
     if (team.archived) return { ok: false, code: "TEAM_ARCHIVED", error: "该空间已结课归档（只读状态）" };
-    const admin = isAdminRole(member?.role) || (Boolean(team.isStandardLibrary) && isPlatformAdmin(uid));
-    if (team.isStandardLibrary && !admin) {
-      return { ok: false, code: "STANDARD_READONLY", error: "公共标准库为全员只读底座，仅标准库管理员可修改；请在设计空间上传" };
+    const sysAdmin = isPlatformAdmin(uid);
+    if (team.isStandardLibrary) {
+      if (!sysAdmin) {
+        return {
+          ok: false,
+          code: "STANDARD_READONLY",
+          error: "公共标准库仅管理员可编辑；课程规范请发布在课程空间，个人资料请写入个人设计空间",
+        };
+      }
+      return { ok: true };
+    }
+    if (getTeamStudioKind(team) === "course") {
+      if (!sysAdmin && !isAdminRole(member?.role)) {
+        return {
+          ok: false,
+          code: "COURSE_READONLY",
+          error: "课程空间为只读模式，仅授课教师与管理员可编辑；个人方案与决策备忘请写入个人设计空间",
+        };
+      }
+      return { ok: true };
     }
     if (!member || member.role === "viewer") {
       return { ok: false, code: "READONLY", error: "当前为只读访问权限" };
@@ -1106,9 +1159,13 @@ export function createCollabService({
   function summarizeTeamForUser(team, uid) {
     const mem = resolveTeamMemberAccess(team, uid);
     const isStandardLibrary = Boolean(team.isStandardLibrary);
+    const studioKind = getTeamStudioKind(team);
     const role = mem?.role || null;
-    const isAdmin = isAdminRole(role) || (isStandardLibrary && isPlatformAdmin(uid));
+    const sysAdmin = isPlatformAdmin(uid);
+    const isAdmin = isStandardLibrary ? sysAdmin : isAdminRole(role) || sysAdmin;
     const canWrite = canWriteTeam(team, mem, uid).ok;
+    const canViewInsights = sysAdmin || (isStandardLibrary && isTeacherOrAdmin(uid)) || (!isStandardLibrary && (isAdmin || canWrite));
+    const canCheckConflicts = sysAdmin || isTeacherOrAdmin(uid) || canWrite;
     const pendingJoins = isAdmin && !team.archived ? (team.joinRequests || []).filter((r) => r.status === "pending").length : 0;
     const pendingSubs = isAdmin && !team.archived ? (team.submissions || []).filter((s) => s.status === "pending").length : 0;
     const activeAssets = (team.assets || []).filter((a) => !a.archived);
@@ -1120,10 +1177,13 @@ export function createCollabService({
       school: team.school || "",
       description: team.description || "",
       isStandardLibrary,
+      studioKind,
       parentStandardId: !isStandardLibrary ? (team.parentStandardId || primaryStd?.id || "") : "",
       parentStandardName: !isStandardLibrary ? (primaryStd?.name || "") : "",
       spaceType: isStandardLibrary ? "standard" : "studio",
       canWrite,
+      canViewInsights,
+      canCheckConflicts,
       discoverable: Boolean(team.discoverable),
       archived: Boolean(team.archived),
       archivedAt: team.archivedAt || 0,
@@ -1338,11 +1398,25 @@ export function createCollabService({
 
   // ---- Route handlers ----
   function sortSpacesForDisplay(a, b) {
+    const kindRank = (x) => (x.isStandardLibrary ? 0 : x.studioKind === "course" ? 1 : 2);
     return (
-      Number(Boolean(b.isStandardLibrary)) - Number(Boolean(a.isStandardLibrary)) ||
+      kindRank(a) - kindRank(b) ||
       Number(Boolean(a.archived)) - Number(Boolean(b.archived)) ||
       (b.updatedAt || 0) - (a.updatedAt || 0)
     );
+  }
+
+  function buildUserWithRole(uid, fallbackName = "") {
+    const user = normalizeUserProfile(store.users[uid], uid, fallbackName);
+    const globalRole = getUserRole(uid);
+    return {
+      ...user,
+      globalRole,
+      globalRoleLabel: GLOBAL_ROLE_LABELS[globalRole] || "学生",
+      isPlatformAdmin: globalRole === "admin",
+      isBootstrapAdmin: isBootstrapAdmin(uid),
+      isTeacher: globalRole === "teacher",
+    };
   }
 
   async function handleMe(req, res) {
@@ -1353,9 +1427,8 @@ export function createCollabService({
       .map((t) => summarizeTeamForUser(t, actor.uid))
       .sort(sortSpacesForDisplay);
     const pendingApprovalsCount = myTeams.reduce((sum, t) => sum + (t.pendingApprovals || 0), 0);
-    const user = normalizeUserProfile(store.users[actor.uid], actor.uid, actor.displayName);
     return ok(res, {
-      user: { ...user, isPlatformAdmin: isPlatformAdmin(actor.uid) },
+      user: buildUserWithRole(actor.uid, actor.displayName),
       stats: computeUserOverallStats(actor.uid),
       teams: myTeams,
       pendingApprovalsCount,
@@ -1471,9 +1544,14 @@ export function createCollabService({
       const school = schoolCheck.ok ? schoolCheck.value : "";
       const description = String(body.description || "").trim().slice(0, 300);
       const discoverable = body.discoverable !== false;
-      if (!name) return fail(res, 400, "MISSING_NAME", "请填写团队名称");
+      const requestedKind = String(body.studioKind || "personal").trim().toLowerCase();
+      const studioKind = requestedKind === "course" ? "course" : "personal";
+      if (studioKind === "course" && !isTeacherOrAdmin(actor.uid)) {
+        return fail(res, 403, "TEACHER_REQUIRED", "仅教师或管理员可创建课程设计空间");
+      }
+      if (!name) return fail(res, 400, "MISSING_NAME", "请填写空间名称");
       const activeOwned = Object.values(store.teams).filter((t) => String(t.createdByUid) === actor.uid && !t.archived).length;
-      if (activeOwned >= 15) return fail(res, 400, "TEAM_LIMIT", "活跃团队数量已达上限（15 个），可先将往届团队归档");
+      if (activeOwned >= 50) return fail(res, 400, "TEAM_LIMIT", "活跃空间数量已达上限（50 个），可先将往届空间归档");
 
       const now = Date.now();
       const parentStd = getPrimaryStandardLibrary();
@@ -1483,6 +1561,7 @@ export function createCollabService({
         school,
         description,
         isStandardLibrary: false,
+        studioKind,
         parentStandardId: String(body.parentStandardId || parentStd?.id || "").trim(),
         discoverable,
         archived: false,
@@ -1591,7 +1670,9 @@ export function createCollabService({
 
     const member = resolveTeamMemberAccess(team, actor.uid);
     if (!member) return fail(res, 403, "NOT_MEMBER", "你还不是该空间成员");
-    const isAdmin = isAdminRole(member.role) || (Boolean(team.isStandardLibrary) && isPlatformAdmin(actor.uid));
+    const isAdmin = team.isStandardLibrary
+      ? isPlatformAdmin(actor.uid)
+      : isAdminRole(member.role) || isPlatformAdmin(actor.uid);
 
     // POST /teams/:teamId/standard-library (platform admin promotes/demotes a space as global Public Standard Library)
     if (req.method === "POST" && rest === "standard-library") {
@@ -1621,7 +1702,7 @@ export function createCollabService({
     const isReadOnlyPost = rest === "files/presign-download";
     if (req.method !== "GET" && !isReadOnlyPost) {
       const wr = canWriteTeam(team, member, actor.uid);
-      if (!wr.ok && rest !== "archive") {
+      if (!wr.ok && rest !== "archive" && rest !== "clone") {
         return fail(res, 403, wr.code || "FORBIDDEN", wr.error);
       }
     }
@@ -1865,6 +1946,9 @@ export function createCollabService({
         name,
         school,
         description,
+        isStandardLibrary: false,
+        studioKind: team.studioKind === "course" && isTeacherOrAdmin(actor.uid) ? "course" : "personal",
+        parentStandardId: team.parentStandardId || getPrimaryStandardLibrary()?.id || "",
         discoverable: Boolean(team.discoverable),
         archived: false,
         archivedAt: 0,
@@ -3741,10 +3825,199 @@ export function createCollabService({
     return fail(res, 404, "NOT_FOUND", "公共区接口不存在");
   }
 
+  function genTeacherInviteCode() {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let body = "";
+    const buf = crypto.randomBytes(8);
+    for (let i = 0; i < 8; i++) body += chars[buf[i] % chars.length];
+    return `TCH-${body}`;
+  }
+
+  function listAllKnownUsers() {
+    const uidSet = new Set(Object.keys(store.users || {}));
+    for (const uid of PLATFORM_ADMIN_UIDS) uidSet.add(String(uid));
+    const teamCounts = new Map();
+    for (const t of Object.values(store.teams || {})) {
+      if (!t || t.isStandardLibrary) continue;
+      for (const m of t.members || []) {
+        const id = String(m.uid);
+        uidSet.add(id);
+        teamCounts.set(id, (teamCounts.get(id) || 0) + 1);
+      }
+    }
+    const rank = { admin: 0, teacher: 1, student: 2 };
+    return [...uidSet]
+      .filter(Boolean)
+      .map((uid) => {
+        const info = buildUserWithRole(uid);
+        return {
+          uid: info.uid,
+          displayName: info.displayName,
+          globalRole: info.globalRole,
+          globalRoleLabel: info.globalRoleLabel,
+          isBootstrapAdmin: info.isBootstrapAdmin,
+          school: info.school || "",
+          teamCount: teamCounts.get(uid) || 0,
+          updatedAt: info.updatedAt || info.createdAt || 0,
+        };
+      })
+      .sort((a, b) => (rank[a.globalRole] ?? 9) - (rank[b.globalRole] ?? 9) || (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  async function handleRoleGovernance(req, res, pathname) {
+    const actor = requireActor(req, res);
+    if (!actor) return;
+
+    // POST /client-api/collab/roles/redeem-code (any student upgrades to teacher with valid invite code)
+    if (req.method === "POST" && pathname === "/client-api/collab/roles/redeem-code") {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        return fail(res, 400, "INVALID_JSON", "请求格式不正确");
+      }
+      const code = String(body.code || "").trim().toUpperCase();
+      if (!code) return fail(res, 400, "MISSING_CODE", "请输入教师认证码");
+      const currentRole = getUserRole(actor.uid);
+      if (currentRole === "admin" || currentRole === "teacher") {
+        return ok(res, {
+          upgraded: false,
+          message: currentRole === "admin" ? "你当前已是管理员身份" : "你当前已是教师身份",
+          user: buildUserWithRole(actor.uid, actor.displayName),
+        });
+      }
+      store.roleInvites ||= [];
+      const inv = store.roleInvites.find((x) => x && !x.revoked && String(x.code || "").toUpperCase() === code);
+      if (!inv) return fail(res, 404, "INVALID_CODE", "认证码无效或已失效");
+      const now = Date.now();
+      if (inv.expiresAt && now > inv.expiresAt) {
+        return fail(res, 410, "CODE_EXPIRED", "该认证码已过期，请联系管理员重新生成");
+      }
+      if (inv.maxUses > 0 && (inv.usedCount || 0) >= inv.maxUses) {
+        return fail(res, 410, "CODE_EXHAUSTED", "该认证码使用次数已满");
+      }
+      const u = normalizeUserProfile(store.users[actor.uid], actor.uid, actor.displayName);
+      u.globalRole = inv.role === "admin" ? "admin" : "teacher";
+      u.updatedAt = now;
+      store.users[actor.uid] = u;
+      inv.usedCount = (inv.usedCount || 0) + 1;
+      inv.usedBy ||= [];
+      inv.usedBy.unshift({ uid: actor.uid, displayName: u.displayName, at: now });
+      if (inv.usedBy.length > 50) inv.usedBy = inv.usedBy.slice(0, 50);
+      saveStore();
+      return ok(res, {
+        upgraded: true,
+        message: "已认证为教师身份，现在可以创建课程设计空间",
+        user: buildUserWithRole(actor.uid, actor.displayName),
+      });
+    }
+
+    // Admin-only routes below
+    if (!isPlatformAdmin(actor.uid)) {
+      return fail(res, 403, "ADMIN_REQUIRED", "仅管理员可执行角色与权限管理");
+    }
+
+    if (req.method === "GET" && pathname === "/client-api/collab/admin/users") {
+      store.roleInvites ||= [];
+      const now = Date.now();
+      const roleInvites = store.roleInvites
+        .filter((x) => x && !x.revoked)
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+        .slice(0, 20)
+        .map((x) => ({
+          id: x.id,
+          code: x.code,
+          role: x.role || "teacher",
+          label: x.label || "",
+          maxUses: Number(x.maxUses || 30),
+          usedCount: Number(x.usedCount || 0),
+          expired: Boolean(x.expiresAt && now > x.expiresAt),
+          expiresAt: x.expiresAt || 0,
+          createdAt: x.createdAt || 0,
+        }));
+      return ok(res, { users: listAllKnownUsers(), roleInvites });
+    }
+
+    const userRoleMatch = pathname.match(/^\/client-api\/collab\/admin\/users\/([^/]+)\/role$/);
+    if (req.method === "POST" && userRoleMatch) {
+      const targetUid = decodeURIComponent(userRoleMatch[1]);
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        return fail(res, 400, "INVALID_JSON", "请求格式不正确");
+      }
+      const nextRole = String(body.role || "").trim().toLowerCase();
+      if (!VALID_GLOBAL_ROLES.has(nextRole)) {
+        return fail(res, 400, "INVALID_ROLE", "角色必须为 admin、teacher 或 student");
+      }
+      if (isBootstrapAdmin(targetUid) && nextRole !== "admin") {
+        return fail(res, 403, "PROTECTED_ADMIN", "系统初始管理员不可降级");
+      }
+      if (String(targetUid) === String(actor.uid) && nextRole !== "admin") {
+        return fail(res, 400, "SELF_DEMOTE_FORBIDDEN", "不能取消自己的管理员身份");
+      }
+      const u = normalizeUserProfile(store.users[targetUid], targetUid);
+      u.globalRole = nextRole;
+      u.updatedAt = Date.now();
+      store.users[targetUid] = u;
+      saveStore();
+      return ok(res, { user: buildUserWithRole(targetUid, u.displayName) });
+    }
+
+    if (req.method === "POST" && pathname === "/client-api/collab/admin/role-invites") {
+      let body = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        return fail(res, 400, "INVALID_JSON", "请求格式不正确");
+      }
+      const label = String(body.label || "教师身份认证码").trim().slice(0, 40) || "教师身份认证码";
+      const maxUses = Math.max(1, Math.min(500, Number.parseInt(body.maxUses ?? "30", 10) || 30));
+      const expiresInDays = Math.max(1, Math.min(365, Number.parseInt(body.expiresInDays ?? "30", 10) || 30));
+      const now = Date.now();
+      const invite = {
+        id: crypto.randomUUID(),
+        code: genTeacherInviteCode(),
+        role: "teacher",
+        label,
+        maxUses,
+        usedCount: 0,
+        usedBy: [],
+        expiresAt: now + expiresInDays * 24 * 60 * 60 * 1000,
+        createdByUid: actor.uid,
+        createdAt: now,
+        revoked: false,
+      };
+      store.roleInvites ||= [];
+      store.roleInvites.unshift(invite);
+      if (store.roleInvites.length > 50) store.roleInvites = store.roleInvites.slice(0, 50);
+      saveStore();
+      return ok(res, { invite });
+    }
+
+    const revokeInvMatch = pathname.match(/^\/client-api\/collab\/admin\/role-invites\/([a-zA-Z0-9-]+)\/revoke$/);
+    if (req.method === "POST" && revokeInvMatch) {
+      store.roleInvites ||= [];
+      const inv = store.roleInvites.find((x) => x && x.id === revokeInvMatch[1]);
+      if (!inv) return fail(res, 404, "NOT_FOUND", "认证码不存在");
+      inv.revoked = true;
+      inv.revokedAt = Date.now();
+      saveStore();
+      return ok(res, { revoked: true });
+    }
+
+    return fail(res, 404, "NOT_FOUND", "角色管理接口不存在");
+  }
+
   async function handleRequest(req, res, pathname) {
     if (!pathname.startsWith("/client-api/collab")) return false;
     // Controlled team model gateway uses its own scoped Bearer token (sk-tapi1-...)
     if (await teamModelApi.handleGatewayRequest(req, res, pathname)) {
+      return true;
+    }
+    if (pathname.startsWith("/client-api/collab/admin/") || pathname.startsWith("/client-api/collab/roles/")) {
+      await handleRoleGovernance(req, res, pathname);
       return true;
     }
     if (req.method === "GET" && pathname === "/client-api/collab/schools") {
@@ -4254,7 +4527,11 @@ export function createCollabService({
     handleRequest,
     teamModelApi,
     resolveActor,
+    getUserRole,
     isPlatformAdmin,
+    isTeacherOrAdmin,
+    canWriteTeam,
+    getTeamStudioKind,
     listTeamsForActor,
     listStandardTeamsRaw,
     getTeamRawForActor,

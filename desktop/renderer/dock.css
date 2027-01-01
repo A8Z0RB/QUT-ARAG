@@ -1311,6 +1311,50 @@ body:has(.modal-mask.open) .app-shell .btn.primary { visibility: hidden; }
   color: var(--cc-silver);
 }
 
+.side-role-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.role-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--cc-mist);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.role-link:hover {
+  color: var(--cc-silver);
+  text-decoration: underline;
+}
+
+.role-select {
+  height: 28px;
+  min-width: 92px;
+  padding: 0 10px;
+  border-radius: var(--cc-r-sm);
+  border: 1px solid var(--cc-line-2);
+  background: var(--cc-subtle);
+  color: var(--cc-ink-1);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.role-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 body.mode-drawer .hide-drawer {
   display: none !important;
 }

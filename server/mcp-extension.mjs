@@ -405,7 +405,15 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
 
   function getAccessibleTeams(actor, teamId = "", { includeStandard = false } = {}) {
     const list = collabService.listTeamsForActor(actor);
-    const filtered = teamId ? list.filter((t) => t.id === teamId || (includeStandard && t.isStandardLibrary)) : list;
+    const targetSummary = teamId ? list.find((t) => t.id === teamId) : null;
+    const targetIsPersonal = Boolean(targetSummary && !targetSummary.isStandardLibrary && targetSummary.studioKind !== "course");
+    const filtered = teamId
+      ? list.filter(
+          (t) =>
+            t.id === teamId ||
+            (includeStandard && (t.isStandardLibrary || (targetIsPersonal && t.studioKind === "course")))
+        )
+      : list;
     const seen = new Set();
     const out = [];
     for (const s of filtered) {
@@ -461,8 +469,22 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     return out;
   }
 
-  function formatHitCitation(hit, isStd, teamName) {
-    const layerTag = isStd ? "公共标准库" : `设计空间·${teamName || hit.teamName || ""}`;
+  function getSpaceLayer(team) {
+    if (!team) return "personal_space";
+    if (team.isStandardLibrary) return "standard_library";
+    if (team.studioKind === "course") return "course_space";
+    return "personal_space";
+  }
+
+  function formatHitCitation(hit, team) {
+    const layer = getSpaceLayer(team);
+    const name = team?.name || hit.teamName || "";
+    const layerTag =
+      layer === "standard_library"
+        ? "公共标准库"
+        : layer === "course_space"
+        ? `课程空间·${name}`
+        : `设计空间·${name}`;
     const pathPart = hit.folder ? `${hit.folder}/${hit.title}` : hit.title;
     const secPart = hit.sectionPath && hit.sectionPath !== hit.title ? ` §${hit.sectionPath}` : "";
     const datePart = hit.updatedDate ? ` (${hit.updatedDate})` : "";
@@ -480,6 +502,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     return (hits || []).map((h) => {
       const t = map.get(h.teamId);
       const isStd = Boolean(t?.isStandardLibrary);
+      const layer = getSpaceLayer(t);
       const a = assetMap.get(`${h.teamId}:${h.assetId}`);
       const fm = a?.fileMeta;
       const isImage = Boolean(fm && (/^image\//i.test(fm.mimeType || "") || /\.(png|jpe?g|webp|gif)$/i.test(fm.fileName || "")));
@@ -487,8 +510,9 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
         ...h,
         kind: h.kind === "workflow" ? "skill" : h.kind,
         isStandardLibrary: isStd,
-        sourceLayer: isStd ? "standard_library" : "design_space",
-        citation: formatHitCitation(h, isStd, t?.name),
+        studioKind: isStd ? "standard" : t?.studioKind === "course" ? "course" : "personal",
+        sourceLayer: layer === "standard_library" ? "standard_library" : layer === "course_space" ? "course_space" : "design_space",
+        citation: formatHitCitation(h, t),
         ...(fm?.objectKey
           ? {
               attachment: {
@@ -528,7 +552,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       const distinctAssets = new Set(res.hits.map((h) => `${h.teamId}:${h.assetId}`));
       if (distinctAssets.size >= 2) {
         res.conflictArbitrationRule =
-          "命中多份资料时若存在数值或画法出入，严禁默默折中或隐瞒：按「设计空间/activeOverrides/用户明确要求 > 学院或课程本位画法 > 通用国标/行业规范」选定执行方案；同级冲突优先匹配当前阶段或 updatedDate 更新的一份，并在回复末尾用 1 句话点明出入来源。";
+          "命中多份资料时若存在数值或画法出入，严禁默默折中或隐瞒：按「个人设计空间/activeOverrides/用户明确要求 > 课程空间要求 > 公共标准库常规画法」选定执行方案；同级冲突优先匹配当前阶段或 updatedDate 更新的一份，并在回复末尾用 1 句话点明出入来源。";
       }
       const activeOverrides = collectActiveOverrides(teams);
       if (activeOverrides.length) {
@@ -546,12 +570,13 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       const fallbackRules = [];
       for (const t of teams) {
         const isStd = Boolean(t.isStandardLibrary);
-        const sourceLayer = isStd ? "standard_library" : "design_space";
+        const isCourse = !isStd && t.studioKind === "course";
+        const sourceLayer = isStd ? "standard_library" : isCourse ? "course_space" : "design_space";
         for (const a of t.assets || []) {
           if (!a || a.archived || a.kind === "file" || a.kind === "skill" || a.kind === "workflow") continue;
           const item = {
             sourceLayer,
-            priority: isStd ? 2 : 1,
+            priority: isStd ? 3 : isCourse ? 2 : 1,
             teamId: t.id,
             teamName: t.name,
             assetId: a.id,
@@ -585,10 +610,12 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     }
     if (name === "list_teams") {
       return wrap({
+        userRole: typeof collabService.getUserRole === "function" ? collabService.getUserRole(actor.uid) : "student",
         teams: collabService.listTeamsForActor(actor).map((t) => ({
           id: t.id,
           name: t.name,
           spaceType: t.isStandardLibrary ? "standard" : "studio",
+          studioKind: t.studioKind || (t.isStandardLibrary ? "standard" : "personal"),
           isStandardLibrary: Boolean(t.isStandardLibrary),
           canWrite: Boolean(t.canWrite),
           role: t.role,
@@ -728,6 +755,8 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       if (titles.length) {
         if (t.isStandardLibrary) {
           stdLines.push(`- [公共标准库 · ${t.name}] ${titles.join("、")}`);
+        } else if (t.studioKind === "course") {
+          studioLines.push(`- [课程空间 · ${t.name}] ${titles.join("、")}`);
         } else {
           studioLines.push(`- [设计空间 · ${t.name}] ${titles.join("、")}`);
         }
@@ -942,8 +971,16 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     if (ragInsightsMatch && method === "GET") {
       const actor = resolveAnyActor(req);
       if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
-      const { team, error } = collabService.getTeamRawForActor(actor, ragInsightsMatch[1]);
+      const { team, member, error } = collabService.getTeamRawForActor(actor, ragInsightsMatch[1]);
       if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
+      const isSysAdmin = typeof collabService.isPlatformAdmin === "function" && collabService.isPlatformAdmin(actor.uid);
+      const isTeacher = typeof collabService.isTeacherOrAdmin === "function" && collabService.isTeacherOrAdmin(actor.uid);
+      const canWrite = typeof collabService.canWriteTeam === "function" ? collabService.canWriteTeam(team, member, actor.uid).ok : true;
+      const canViewInsights = isSysAdmin || (team.isStandardLibrary && isTeacher) || (!team.isStandardLibrary && canWrite);
+      if (!canViewInsights) {
+        sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: "仅管理员、教师或空间可编辑成员可查看检索日志与知识盲区" } });
+        return true;
+      }
       const status = ragEngine.syncTeam(team);
       const insights = ragEngine.getTeamSearchInsights(team.id);
       sendJson(res, 200, { ok: true, data: { ...insights, status } });
@@ -967,8 +1004,11 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
       const { team, member, error } = collabService.getTeamRawForActor(actor, ragReindexMatch[1]);
       if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
-      if (team.isStandardLibrary && member?.role === "viewer") {
-        sendJson(res, 403, { ok: false, error: { code: "STANDARD_READONLY", message: "仅标准库管理员可执行向量重算" } });
+      const wr = typeof collabService.canWriteTeam === "function"
+        ? collabService.canWriteTeam(team, member, actor.uid)
+        : { ok: !(team.isStandardLibrary && member?.role === "viewer"), code: "STANDARD_READONLY", error: "仅管理员可执行向量重算" };
+      if (!wr.ok) {
+        sendJson(res, 403, { ok: false, error: { code: wr.code || "FORBIDDEN", message: wr.error || "无权重算向量索引" } });
         return true;
       }
       const status = await ragEngine.warmTeamVectors(team);
@@ -1007,8 +1047,15 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     if (ragConflictsMatch && method === "POST") {
       const actor = resolveAnyActor(req);
       if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
-      const { team, error } = collabService.getTeamRawForActor(actor, ragConflictsMatch[1]);
+      const { team, member, error } = collabService.getTeamRawForActor(actor, ragConflictsMatch[1]);
       if (error) { sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: error } }); return true; }
+      const isSysAdmin = typeof collabService.isPlatformAdmin === "function" && collabService.isPlatformAdmin(actor.uid);
+      const isTeacher = typeof collabService.isTeacherOrAdmin === "function" && collabService.isTeacherOrAdmin(actor.uid);
+      const canWrite = typeof collabService.canWriteTeam === "function" ? collabService.canWriteTeam(team, member, actor.uid).ok : true;
+      if (!isSysAdmin && !isTeacher && !canWrite) {
+        sendJson(res, 403, { ok: false, error: { code: "FORBIDDEN", message: "仅管理员、教师或空间可编辑成员可执行冲突检测" } });
+        return true;
+      }
       const body = await readJsonBody(req).catch(() => ({}));
       const assetId = String(body.assetId || "").trim();
       if (!assetId) { sendJson(res, 400, { ok: false, error: { code: "MISSING_ASSET", message: "请指定要检测的条目 ID" } }); return true; }

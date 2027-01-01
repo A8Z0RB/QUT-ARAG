@@ -187,10 +187,22 @@ function startMockServer() {
 
     if (url.pathname === "/api/collab/me") {
       return send(200, {
-        user: { uid: "1", username: "linzy", displayName: "林致远", isPlatformAdmin: true },
+        user: { uid: "1", username: "linzy", displayName: "林致远", globalRole: "admin", globalRoleLabel: "管理员", isPlatformAdmin: true, isBootstrapAdmin: true },
         teams: [
-          { id: stdTeam.id, name: stdTeam.name, isStandardLibrary: true, spaceType: "standard", canWrite: false, role: "viewer", revision: stdTeam.revision, assetCount: 2 },
-          { id: team.id, name: team.name, isStandardLibrary: false, spaceType: "studio", canWrite: true, role: team.role, revision: team.revision, assetCount: 4 },
+          { id: stdTeam.id, name: stdTeam.name, isStandardLibrary: true, studioKind: "standard", spaceType: "standard", canWrite: false, canViewInsights: true, canCheckConflicts: true, role: "viewer", revision: stdTeam.revision, assetCount: 2 },
+          { id: team.id, name: team.name, isStandardLibrary: false, studioKind: "personal", spaceType: "studio", canWrite: true, canViewInsights: true, canCheckConflicts: true, role: team.role, revision: team.revision, assetCount: 4 },
+        ],
+      });
+    }
+    if (url.pathname === "/api/collab/admin/users") {
+      return send(200, {
+        users: [
+          { uid: "1", displayName: "林致远", globalRole: "admin", globalRoleLabel: "管理员", isBootstrapAdmin: true, school: "青岛理工大学", teamCount: 2, updatedAt: now - 600000 },
+          { uid: "20", displayName: "李明华", globalRole: "teacher", globalRoleLabel: "教师", isBootstrapAdmin: false, school: "青岛理工大学", teamCount: 3, updatedAt: now - 1800000 },
+          { uid: "10", displayName: "陈思宇", globalRole: "student", globalRoleLabel: "学生", isBootstrapAdmin: false, school: "青岛理工大学", teamCount: 2, updatedAt: now - 3600000 },
+        ],
+        roleInvites: [
+          { id: "inv-1", code: "TCH-QUT2026A", role: "teacher", label: "建筑学院设计课教师", maxUses: 30, usedCount: 4, expired: false, expiresAt: now + 86400000 * 25, createdAt: now - 86400000 * 5 },
         ],
       });
     }
@@ -492,6 +504,18 @@ async function snap(win, name) {
   assert.equal(mapCheck.gaps, 1, "12-semantic-map: expected 1 projected blind-spot marker");
   await auditViewport(win, "12-semantic-map");
   await snap(win, "12-semantic-map.png");
+
+  // 8. Admin Role & Permission Governance view
+  await win.webContents.executeJavaScript(`document.getElementById("navRoles").click();`);
+  await delay(400);
+  const roleCheck = await win.webContents.executeJavaScript(`({
+    roleSelects: document.querySelectorAll('[data-user-role]').length,
+    teacherCodes: document.querySelectorAll('[data-copy-tcode]').length
+  })`);
+  assert.equal(roleCheck.roleSelects, 3, "13-roles-admin: expected 3 user role selectors");
+  assert.equal(roleCheck.teacherCodes, 1, "13-roles-admin: expected 1 active teacher invite code");
+  await auditViewport(win, "13-roles-admin");
+  await snap(win, "13-roles-admin.png");
 
   console.log("SIDEBAR_UI_PASSED");
   server.close();
