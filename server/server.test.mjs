@@ -195,6 +195,98 @@ test("QUT-ARAG standalone server: auth, 3-role RBAC, course spaces, and 3-tier M
     assert.ok(layers.has("course_space"));
     assert.equal(payload.activeOverrides.length, 1);
 
+    // 4.5 MCP Safe Iteration & Structure Lock tests (admin vs student permissions)
+    const adminPatRes = await srv.req("POST", "/api/auth/tokens", {
+      token: adminToken,
+      body: { name: "Admin-MCP" },
+    });
+    const adminPat = adminPatRes.json.data.token;
+
+    // Seed a long standard doc in an existing folder "01_制图规范"
+    const longStdBody = "# CAD 制图规范\n\n" + "1:200 房间文字模型字高 480mm，纸上 2.4mm。\n" + "其余详细图层与线宽说明条款。".repeat(30);
+    const stdLongRes = await srv.req("POST", `/api/spaces/${stdSpace.id}/simple-assets`, {
+      token: adminToken,
+      body: { kind: "rule", folder: "01_制图规范", title: "CAD字高详解", content: longStdBody },
+    });
+    const stdLongId = stdLongRes.json.data.asset.id;
+
+    // (a) Student PAT CANNOT patch Public Standard Library (strict user permission parity!)
+    const stuPatchStd = await srv.req("POST", "/api/mcp", {
+      token: pat,
+      body: {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "patch_team_asset", arguments: { teamId: stdSpace.id, assetId: stdLongId, oldText: "480mm", newText: "999mm" } },
+      },
+    });
+    assert.equal(stuPatchStd.json.result.isError, true);
+    assert.match(stuPatchStd.json.result.content[0].text, /仅管理员可编辑/);
+
+    // (b) Admin PAT CAN safely patch via patch_team_asset -> increments to v2 and keeps folder locked
+    const adminPatchOk = await srv.req("POST", "/api/mcp", {
+      token: adminPat,
+      body: {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "patch_team_asset", arguments: { teamId: stdSpace.id, assetId: stdLongId, oldText: "480mm", newText: "500mm", changeNote: "字高微调" } },
+      },
+    });
+    assert.equal(Boolean(adminPatchOk.json.result.isError), false);
+    const patchedObj = JSON.parse(adminPatchOk.json.result.content[0].text);
+    assert.equal(patchedObj.version, 2);
+    assert.equal(patchedObj.folder, "01_制图规范");
+
+    // (c) Admin PAT CANNOT move an existing doc's folder via save_team_asset (FOLDER_LOCKED)
+    const adminMoveBlocked = await srv.req("POST", "/api/mcp", {
+      token: adminPat,
+      body: {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "save_team_asset", arguments: { teamId: stdSpace.id, targetAssetId: stdLongId, folder: "99_乱建目录", kind: "rule", title: "CAD字高详解", content: longStdBody } },
+      },
+    });
+    assert.equal(adminMoveBlocked.json.result.isError, true);
+    assert.match(adminMoveBlocked.json.result.content[0].text, /FOLDER_LOCKED/);
+
+    // (d) Admin PAT CANNOT silently truncate existing long doc by >50% (CONTENT_TRUNCATION_BLOCKED)
+    const adminTruncBlocked = await srv.req("POST", "/api/mcp", {
+      token: adminPat,
+      body: {
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        params: { name: "save_team_asset", arguments: { teamId: stdSpace.id, targetAssetId: stdLongId, kind: "rule", title: "CAD字高详解", content: "# 简略摘要\n其余省略" } },
+      },
+    });
+    assert.equal(adminTruncBlocked.json.result.isError, true);
+    assert.match(adminTruncBlocked.json.result.content[0].text, /CONTENT_TRUNCATION_BLOCKED/);
+
+    // (e) Admin PAT CANNOT invent an undefined folder when creating a new doc (UNKNOWN_FOLDER)
+    const adminNewDirBlocked = await srv.req("POST", "/api/mcp", {
+      token: adminPat,
+      body: {
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: { name: "save_team_asset", arguments: { teamId: stdSpace.id, folder: "AI自创目录", kind: "doc", title: "杂项", content: "正文内容测试" } },
+      },
+    });
+    assert.equal(adminNewDirBlocked.json.result.isError, true);
+    assert.match(adminNewDirBlocked.json.result.content[0].text, /UNKNOWN_FOLDER/);
+
+    // (f) Verify MCP exposes zero delete/move/folder-mutation tools
+    const toolsListRes = await srv.req("POST", "/api/mcp", {
+      token: adminPat,
+      body: { jsonrpc: "2.0", id: 15, method: "tools/list", params: {} },
+    });
+    const toolNames = toolsListRes.json.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes("patch_team_asset"));
+    assert.ok(toolNames.includes("presign_asset_upload"));
+    assert.equal(toolNames.some((n) => /delete|remove|move|folder/i.test(n)), false);
+
     // 5. Profile display name update, course member promote/remove, leave & delete space
     const profRes = await srv.req("POST", "/api/auth/profile", {
       token: stuToken,

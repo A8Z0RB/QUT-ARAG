@@ -596,6 +596,21 @@ export function createSpaceService({
     return { team, member };
   }
 
+  function getExistingFolderSet(team) {
+    const set = new Set();
+    const add = (fp) => {
+      const clean = normalizeFolderPath(fp);
+      if (!clean) return;
+      const segs = clean.split("/");
+      for (let i = 1; i <= segs.length; i++) set.add(segs.slice(0, i).join("/"));
+    };
+    for (const f of team?.folders || []) add(f);
+    for (const a of team?.assets || []) {
+      if (a && !a.archived && a.folder) add(a.folder);
+    }
+    return set;
+  }
+
   function upsertAssetDirect(actor, args = {}) {
     const teamId = String(args.teamId || "").trim();
     const { team, member, error } = getTeamRawForActor(actor, teamId);
@@ -606,20 +621,44 @@ export function createSpaceService({
     const fields = validateAssetFields(args);
     if (fields.error) return { ok: false, error: fields.error };
 
+    const viaMcp = Boolean(args.viaMcp);
     const now = Date.now();
     const targetId = String(args.targetAssetId || "").trim();
     team.assets ||= [];
     let asset = targetId ? team.assets.find((a) => !a.archived && (a.id === targetId || a.slug === targetId)) : null;
+    if (targetId && !asset) {
+      return { ok: false, code: "ASSET_NOT_FOUND", error: `未找到目标条目（${targetId}），请先调用 list_team_assets 确认资产 ID` };
+    }
     if (!asset && !targetId && fields.title === "设计决策备忘.md") {
       asset = team.assets.find((a) => !a.archived && (a.slug === "design-decisions" || String(a.title || "").includes("设计决策备忘")));
     }
 
     if (asset) {
+      // MCP Hard Guardrails when iterating an existing asset
+      if (viaMcp) {
+        const curFolder = normalizeFolderPath(asset.folder || "");
+        if (args.folder !== undefined && normalizeFolderPath(args.folder) !== curFolder) {
+          return {
+            ok: false,
+            code: "FOLDER_LOCKED",
+            error: `禁止 AI 通过 MCP 更改已有条目的所在目录（原目录：${curFolder || "根目录"}）；请保持目录不变，如需调整目录请由用户在桌面端手动移动`,
+          };
+        }
+        const oldLen = String(asset.content || "").trim().length;
+        const newLen = String(fields.content || "").trim().length;
+        if (oldLen >= 300 && newLen < Math.floor(oldLen * 0.5) && args.allowShrink !== true) {
+          return {
+            ok: false,
+            code: "CONTENT_TRUNCATION_BLOCKED",
+            error: `防截断拦截：新版正文（${newLen} 字）不足原版（${oldLen} 字）的 50%，疑似省略或截断！请改用 patch_team_asset 做局部精准修改；若确需大幅精简，请显式传入 allowShrink: true`,
+          };
+        }
+      }
       asset.kind = fields.kind;
       asset.title = fields.title;
-      asset.description = fields.description;
+      if (args.description !== undefined) asset.description = fields.description;
       asset.content = fields.content;
-      if (args.folder !== undefined) asset.folder = fields.folder;
+      if (!viaMcp && args.folder !== undefined) asset.folder = fields.folder;
       if (fields.isChecklist !== undefined) asset.isChecklist = fields.isChecklist;
       if (fields.fileMeta) asset.fileMeta = fields.fileMeta;
       if (fields.linkMeta) asset.linkMeta = fields.linkMeta;
@@ -628,8 +667,36 @@ export function createSpaceService({
       asset.updatedByName = actor.displayName;
       asset.updatedAt = now;
       if (asset.folder) ensureFolderRecorded(team, asset.folder);
-      appendAssetHistory(team.id, asset, args.changeNote || "迭代更新", "update");
+      appendAssetHistory(team.id, asset, args.changeNote || (viaMcp ? "AI 通过 MCP 更新版本" : "迭代更新"), "update");
     } else {
+      // MCP Hard Guardrails when creating a new asset
+      if (viaMcp) {
+        if (fields.folder) {
+          const existingFolders = getExistingFolderSet(team);
+          if (!existingFolders.has(fields.folder)) {
+            const available = [...existingFolders].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+            return {
+              ok: false,
+              code: "UNKNOWN_FOLDER",
+              error: `禁止 AI 擅自创建未定义的目录「${fields.folder}」。请将文档归入已有目录${available.length ? `（可选：${available.join("、")}）` : "（当前仅根目录）"}，或由用户在桌面端先建立目录`,
+            };
+          }
+        }
+        const dup = team.assets.find(
+          (a) =>
+            a &&
+            !a.archived &&
+            normalizeFolderPath(a.folder || "") === fields.folder &&
+            String(a.title || "").trim().toLowerCase() === fields.title.toLowerCase()
+        );
+        if (dup) {
+          return {
+            ok: false,
+            code: "DUPLICATE_TITLE",
+            error: `当前目录已存在同名条目「${dup.title}」（assetId=${dup.id}），请使用 patch_team_asset 做局部修改，或传 targetAssetId="${dup.id}" 迭代升级`,
+          };
+        }
+      }
       asset = {
         id: crypto.randomUUID(),
         kind: fields.kind,
@@ -652,13 +719,111 @@ export function createSpaceService({
       };
       team.assets.unshift(asset);
       if (asset.folder) ensureFolderRecorded(team, asset.folder);
-      appendAssetHistory(team.id, asset, args.changeNote || "首次上传", "create");
+      appendAssetHistory(team.id, asset, args.changeNote || (viaMcp ? "AI 通过 MCP 新建" : "首次上传"), "create");
     }
 
     team.revision = (team.revision || 1) + 1;
     team.updatedAt = now;
     saveStore();
     return { ok: true, asset, revision: team.revision, team };
+  }
+
+  function patchAssetDirect(actor, { teamId, assetId, oldText, newText, changeNote = "" } = {}) {
+    const { team, member, error } = getTeamRawForActor(actor, String(teamId || "").trim());
+    if (error) return { ok: false, error };
+    const wr = canWriteTeam(team, member, actor?.uid);
+    if (!wr.ok) return { ok: false, error: wr.error };
+
+    const key = String(assetId || "").trim();
+    const asset = (team.assets || []).find((a) => !a.archived && (a.id === key || a.slug === key));
+    if (!asset) return { ok: false, code: "ASSET_NOT_FOUND", error: "未找到目标条目，请先调用 list_team_assets 确认 assetId" };
+    if (asset.kind === "file" && !String(asset.content || "").trim()) {
+      return { ok: false, code: "BINARY_ONLY", error: "该条目为纯二进制附件，请使用 presign_asset_upload + save_team_asset 替换文件" };
+    }
+
+    const findStr = String(oldText || "").replace(/\r\n/g, "\n");
+    const replStr = String(newText ?? "").replace(/\r\n/g, "\n");
+    if (!findStr.trim()) {
+      return { ok: false, code: "MISSING_OLD_TEXT", error: "请提供要替换的原文片段 oldText（非空）" };
+    }
+
+    const current = String(asset.content || "").replace(/\r\n/g, "\n");
+    const firstIdx = current.indexOf(findStr);
+    if (firstIdx < 0) {
+      return {
+        ok: false,
+        code: "OLD_TEXT_NOT_FOUND",
+        error: "未在当前文档正文中找到完全匹配的 oldText，请先调用 get_team_asset 读取最新正文后重试",
+      };
+    }
+    const secondIdx = current.indexOf(findStr, firstIdx + findStr.length);
+    if (secondIdx >= 0) {
+      return {
+        ok: false,
+        code: "OLD_TEXT_AMBIGUOUS",
+        error: "oldText 在文档中出现多处匹配，请补充前后上下文行以确保唯一精准替换",
+      };
+    }
+
+    const nextContent = `${current.slice(0, firstIdx)}${replStr}${current.slice(firstIdx + findStr.length)}`.trim();
+    if (!nextContent) return { ok: false, code: "EMPTY_RESULT", error: "替换后正文不能为空" };
+    if (nextContent.length > MAX_CONTENT) return { ok: false, code: "TOO_LONG", error: `替换后正文超过 ${MAX_CONTENT} 字符上限` };
+
+    const now = Date.now();
+    asset.content = nextContent;
+    asset.version = (asset.version || 1) + 1;
+    asset.updatedByUid = actor.uid;
+    asset.updatedByName = actor.displayName;
+    asset.updatedAt = now;
+    appendAssetHistory(team.id, asset, String(changeNote || "AI 局部精准修订").trim().slice(0, 140), "patch");
+    team.revision = (team.revision || 1) + 1;
+    team.updatedAt = now;
+    saveStore();
+    return { ok: true, asset, revision: team.revision, team };
+  }
+
+  function presignAssetUploadDirect(actor, { teamId, fileName, sizeBytes, sha256 = "" } = {}) {
+    const { team, member, error } = getTeamRawForActor(actor, String(teamId || "").trim());
+    if (error) return { ok: false, error };
+    const wr = canWriteTeam(team, member, actor?.uid);
+    if (!wr.ok) return { ok: false, error: wr.error };
+
+    const { storage: eff } = resolveEffectiveStorage(team);
+    if (!eff?.endpoint || !eff?.secretEnc) {
+      return { ok: false, error: "尚未配置对象存储服务，请联系管理员配置总存储" };
+    }
+    const cleanName = sanitizeFileName(fileName || "file.bin");
+    const size = Number(sizeBytes || 0);
+    if (!Number.isFinite(size) || size <= 0 || size > MAX_FILE_BYTES) {
+      return { ok: false, error: `文件大小需在 1B 至 ${Math.round(MAX_FILE_BYTES / 1024 / 1024)} MiB 之间` };
+    }
+    if (eff.mode === "webdav") {
+      return { ok: false, error: "当前存储为 WebDAV 模式，暂不支持 MCP 直传，请在桌面端拖入或右键替换文件" };
+    }
+    const objectKey = `qut-arag/spaces/${team.id}/${Date.now()}-${crypto.randomBytes(4).toString("hex")}-${cleanName}`;
+    const secret = decryptSecret(eff.secretEnc, storageKeyBuf);
+    const uploadUrl = presignS3Url({
+      method: "PUT",
+      endpoint: eff.endpoint,
+      bucket: eff.bucket,
+      region: eff.region,
+      accessKeyId: eff.accessKeyId,
+      secretAccessKey: secret,
+      objectKey,
+      expiresSec: 300,
+      pathStyle: eff.pathStyle !== false,
+    });
+    return {
+      ok: true,
+      mode: "s3",
+      teamId: team.id,
+      fileName: cleanName,
+      sizeBytes: size,
+      sha256: String(sha256 || "").trim().toLowerCase(),
+      objectKey,
+      uploadUrl,
+      expiresInSec: 300,
+    };
   }
 
   function updateAssetMetaDirect(actor, { teamId, assetId, folder, title, isChecklist } = {}) {
@@ -1565,7 +1730,9 @@ export function createSpaceService({
     listStandardTeamsRaw,
     getTeamRawForActor,
     presignAssetDownloadDirect,
+    presignAssetUploadDirect,
     upsertAssetDirect,
+    patchAssetDirect,
     updateAssetMetaDirect,
     batchAssetsDirect,
     manageFolderDirect,

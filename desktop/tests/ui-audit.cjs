@@ -527,9 +527,11 @@ async function snap(win, name) {
     const row = document.querySelector('[data-open-asset]');
     const r = row.getBoundingClientRect();
     row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 140, clientY: r.top + 14 }));
-    return document.querySelectorAll('#ctxMenu.open .ctx-item').length;
+    const labels = [...document.querySelectorAll('#ctxMenu.open .ctx-item')].map((el) => el.textContent.trim());
+    return { count: labels.length, hasReplace: labels.some((l) => l.includes('替换文件')) };
   })()`);
-  assert.ok(ctxCount >= 6, "14-context-menu: expected >= 6 context menu actions on file row, got " + ctxCount);
+  assert.ok(ctxCount.count >= 7, "14-context-menu: expected >= 7 context menu actions on file row, got " + ctxCount.count);
+  assert.equal(ctxCount.hasReplace, true, "14-context-menu: expected '替换文件' action in context menu");
   await auditViewport(win, "14-context-menu");
   await snap(win, "14-context-menu.png");
 

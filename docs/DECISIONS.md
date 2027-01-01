@@ -104,4 +104,10 @@
   1. **服务端独立与大瘦身**：删除原 4,550 行寄生于旧 Harness BFF 的 `server/collab-service.mjs`，拆分为零依赖纯 Node 22 独立栈：`server/index.mjs`（HTTP 入口）、`server/auth-service.mjs`（账号/学号 + 密码 `scrypt` + HMAC 令牌 + 可选 `CAMPUS_REGISTER_CODE`）、`server/space-service.mjs`（三角色 RBAC + 三层空间 + S3/WebDAV + 历史回滚）、`server/s3-signer.mjs`、`server/rag-engine.mjs`、`server/mcp-extension.mjs`，并配套 `Dockerfile`、`docker-compose.yml`、`.env.example`。
   2. **独立生产容器**：在 VPS 上新建 `/opt/qut-arag/` 与独立容器 `qut-arag-server`（`127.0.0.1:8795`，`mem_limit: 128m`），通过 Caddy `https://cocollab.top/arag/*` 对外提供独立 HTTPS 服务，完全脱离 `new-api` 与 `gateway-client-bff`；无损迁移既有公共标准库、缤纷云 S4 加密密钥与 70 条已预热向量索引。
   3. **全面去 Cocollab 化**：桌面端默认直连 `https://cocollab.top/arag`，MCP 服务标识改为 `qut-arag`、PAT 前缀改为 `qar_pat_`、全局规则围栏改为 `QUT-ARAG:MCP_RULE:START/END`，并在一键导入/移除时自动清理历史 `cocollab` 配置条目避免冲突。
-- **理由**：彻底摆脱商业中转站/余额/模型代理/分支审批的历史包袱，使 `QUT-ARAG` 成为任何建筑学院都能一键 `docker compose up -d` 自托管的纯净开源知识库。
+### ADR-013：受控 AI 迭代护栏、目录结构锁与桌面端文件替换流（2027-01-01）
+- **决策**：
+  1. **权限与用户 100% 一致**：MCP PAT 每次调用均动态实时校验账号当前角色（`admin / teacher / student`）与空间写权限（`canWriteTeam`）；学生/教师 AI 严禁改写公共标准库，学生 AI 严禁改写课程空间。
+  2. **限定 AI 的修改与迭代方式**：新增主力局部补丁工具 `patch_team_asset(oldText -> newText)`（需唯一匹配原文，自动递增版本并留存历史）与二进制样板直传工具 `presign_asset_upload`；`save_team_asset` 启用 50% 防截断拦截（除非显式 `allowShrink: true`）。
+  3. **硬锁目录与文件结构**：MCP 更新已有条目强制锁定原 `folder` 不变（`FOLDER_LOCKED`），新建条目禁止发明未定义新目录（`UNKNOWN_FOLDER`）且阻止同目录重名重复创建（`DUPLICATE_TITLE`）；MCP 刻意不暴露任何删除文件、删改目录或跨目录移动工具，彻底防止 AI 破坏知识库目录树。
+  4. **桌面端零摩擦替换**：拖入同名文件自动提示「替换升级（`v+1`）」或保留副本；文件右键菜单新增「替换文件」直换新版；详情页主按钮文案由「迭代」简化为「编辑」。
+- **理由**：顺应真实“AI 精准补丁 + 人手拖入/右键替换”的迭代习惯，用服务端硬约束取代口头提示，杜绝 AI 截断长规范或乱改目录树。

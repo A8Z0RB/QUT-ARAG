@@ -26,6 +26,7 @@
     "默认基线与创意优先：知识库内容全部作为默认常规选项——当用户未作特殊要求时默认遵循并注明来源 citation；若用户明确提出差异化创意，或检索返回的 activeOverrides 中有当前课题的已确认决策，则以用户意图为准（绝不强行改回常规做法），仅简短提示差异或代价，并继续遵循其余不冲突的标准。",
     "多解法择优与冲突仲裁：若知识库对开放性设计问题提供多种解法，结合当前场地、题型与用户意图择优采用并简述理由；若命中多份存在实质数值或画法冲突的规范，严禁默默折中或隐瞒——按「个人设计空间/activeOverrides/用户明确要求 > 课程空间要求 > 公共标准库常规画法」选定执行，并在回复末尾用 1 句话点明出入来源。",
     "样板与附件拉取：若检索结果带有 attachment.downloadable: true（如 .dwt/.ctb/.3dm/.gh/.dwg 样板或参考图）且当前出图/建模任务需要本地文件，调用 get_asset_download_url 获取 5 分钟直连链接与 sha256，下载到工作区复用（本地已有同 sha256 文件时直接复用）。",
+    "受控编辑与目录锁死（权限与用户一致）：修改知识库必须经由 QUT-ARAG MCP 执行，并严格受当前账号角色权限约束（仅管理员可改公共标准库、仅授课教师可改课程空间、学生仅可写个人设计空间）。修改已有文档优先调用 patch_team_asset 做局部精准补丁，禁止整篇截断；替换二进制样板先调用 presign_asset_upload 再绑定 save_team_asset。严禁擅自更改已有文档目录、发明未定义新目录或试图删除文件/目录。",
     "防压缩丢失（单一事实来源）：仅当用户明确敲定偏离常规的差异化决策或已按此出图修改时（随口讨论不写入），调用 save_team_asset 在当前可写的个人设计空间中按主题覆盖更新唯一一份「设计决策备忘.md」（每条写成 - [主题] 决策（原因），控制在 15 条内，不在本地写重复副本）。",
     "交付前自检：在输出图纸脚本、柱网/墙体/空间排布、图层配置或正式设计成果前，静默调用 get_compliance_checklist 做基线核查：无意疏漏直接修正，用户主动追求的差异化设计予以保留。",
   ].join("\n");
@@ -984,9 +985,54 @@
   const ICON_LINK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`;
   const ICON_CLIP = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
 
+  function findMatchingAssetInFolder(team, folderPath, title, fileName = "") {
+    const cleanFolder = normalizeFolderPath(folderPath);
+    const stripExt = (s) => String(s || "").trim().toLowerCase().replace(/\.[a-z0-9]{1,8}$/i, "");
+    const rawT = String(title || "").trim().toLowerCase();
+    const rawF = String(fileName || "").trim().toLowerCase();
+    const baseT = stripExt(title);
+    const baseF = stripExt(fileName);
+    return (
+      (team?.assets || []).find((a) => {
+        if (!a || a.archived || isSkillAsset(a)) return false;
+        if (normalizeFolderPath(a.folder || "") !== cleanFolder) return false;
+        const at = String(a.title || "").trim().toLowerCase();
+        const af = String(a.fileMeta?.fileName || "").trim().toLowerCase();
+        if (rawT && at === rawT) return true;
+        if (rawF && (at === rawF || af === rawF)) return true;
+        if (baseT && stripExt(at) === baseT) return true;
+        if (baseF && stripExt(at) === baseF) return true;
+        return false;
+      }) || null
+    );
+  }
+
   async function ingestPreparedItemsToCloud({ team, items, baseFolder = "", onProgress = null }) {
-    if (!items || !items.length) return { okCount: 0, lastErr: null };
+    if (!items || !items.length) return { okCount: 0, replacedCount: 0, lastErr: null };
+
+    // Detect same-name files in target folders -> offer clean v+1 upgrade instead of duplicating
+    const matchMap = new Map();
+    for (let i = 0; i < items.length; i++) {
+      const p = items[i];
+      if (p.isSkillFile) continue;
+      const targetFolder = joinFolderPath(baseFolder, p.relFolder || "");
+      const matched = findMatchingAssetInFolder(team, targetFolder, p.title || p.fileName, p.fileName);
+      if (matched) matchMap.set(i, matched);
+    }
+
+    let replaceMatches = false;
+    if (matchMap.size > 0) {
+      const sampleNames = [...matchMap.values()].slice(0, 3).map((a) => `「${a.title}」`).join("、");
+      const more = matchMap.size > 3 ? ` 等 ${matchMap.size} 个文件` : "";
+      replaceMatches = await askConfirm({
+        title: `发现 ${matchMap.size} 个同名文件`,
+        message: `当前目录已有 ${sampleNames}${more}。点击「替换升级」将直接覆盖为新版本并保留历史快照；点击「取消」则保留为独立新副本。`,
+        confirmLabel: "替换升级",
+      });
+    }
+
     let okCount = 0;
+    let replacedCount = 0;
     let lastErr = null;
     for (let i = 0; i < items.length; i++) {
       const p = items[i];
@@ -1001,21 +1047,62 @@
         lastErr = new Error(p.parseWarning || `「${p.fileName}」未能提取到正文文本`);
         continue;
       }
+      const existingMatch = replaceMatches ? matchMap.get(i) : null;
       try {
         await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
-          kind: resolvedKind,
-          folder: targetFolder,
-          title: p.title || p.fileName,
-          description: p.description || "",
-          content: p.text || "",
+          ...(existingMatch ? { targetAssetId: existingMatch.id } : {}),
+          kind: existingMatch ? (existingMatch.kind === "workflow" ? "skill" : existingMatch.kind) : resolvedKind,
+          folder: existingMatch ? (existingMatch.folder || "") : targetFolder,
+          title: existingMatch ? existingMatch.title : (p.title || p.fileName),
+          description: existingMatch ? (existingMatch.description || p.description || "") : (p.description || ""),
+          content: p.text || (existingMatch ? existingMatch.content || "" : ""),
+          changeNote: existingMatch ? `拖入替换文件（${p.fileName}）` : "首次上传",
           ...(p.fileMeta ? { fileMeta: p.fileMeta } : {}),
         });
         okCount++;
+        if (existingMatch) replacedCount++;
       } catch (err) {
         lastErr = err;
       }
     }
-    return { okCount, lastErr };
+    return { okCount, replacedCount, lastErr };
+  }
+
+  async function handleReplaceAssetFile(team, asset) {
+    if (!team || !asset) return;
+    const hasStorage = Boolean(team.storage?.configured);
+    setUploadProgress(`正在选择并解析用于替换「${asset.title}」的新文件…`);
+    try {
+      const parsed = await api.pickAndPrepareFile({ teamId: team.id, hasStorage, multiple: false });
+      if (!parsed) {
+        setUploadProgress("");
+        return;
+      }
+      const curKind = asset.kind === "workflow" ? "skill" : asset.kind || "doc";
+      if (curKind === "file" && !parsed.fileMeta) {
+        setUploadProgress("");
+        return showToast("该条目为附件类型，请先配置总存储再替换原件");
+      }
+      setUploadProgress(`正在替换升级「${asset.title}」并刷新云端 RAG…`);
+      const res = await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
+        targetAssetId: asset.id,
+        kind: curKind,
+        folder: asset.folder || "",
+        title: asset.title,
+        description: asset.description || "",
+        content: parsed.text || asset.content || "",
+        changeNote: `右键替换文件（${parsed.fileName}）`,
+        ...(parsed.fileMeta ? { fileMeta: parsed.fileMeta } : {}),
+      });
+      setUploadProgress("");
+      await refreshActiveTeam();
+      renderShell();
+      const nextVer = res?.asset?.version || (asset.version || 1) + 1;
+      showToast(`已替换「${asset.title}」升级至 v${nextVer}`);
+    } catch (err) {
+      setUploadProgress("");
+      showToast(err);
+    }
   }
 
   async function moveAssetsToFolder(team, assetIds, targetFolder) {
@@ -1938,7 +2025,7 @@
           ${hasFile ? `<button type="button" id="btnDetailDlFile" class="btn ${!canWrite && !isSkill ? "primary" : ""} sm">下载原件</button>` : `<button type="button" id="btnDetailDlMd" class="btn ghost sm">下载文档</button>`}
           <button type="button" id="btnAssetHist" class="btn ghost sm">历史</button>
           ${canDelete ? `<button type="button" id="btnDeleteAsset" class="btn ghost sm" style="color:var(--cc-err);">删除</button>` : ""}
-          ${canWrite ? `<button type="button" id="btnIterateAsset" class="btn primary sm">迭代</button>` : ""}
+          ${canWrite ? `<button type="button" id="btnIterateAsset" class="btn primary sm">编辑</button>` : ""}
         </div>
       </div>
 
@@ -3299,7 +3386,7 @@
       let attachedFileMeta = existing?.fileMeta ? { ...existing.fileMeta } : null;
       const curKind = existing.kind === "workflow" ? "skill" : existing.kind || "doc";
       openModal({
-        title: `迭代 · ${existing.title}`,
+        title: `编辑 · ${existing.title}`,
         wide: true,
         guardDirty: true,
         bodyHtml: `
@@ -3328,7 +3415,7 @@
         `,
         footHtml: `
           <button type="button" class="btn ghost" id="aeCancel">取消</button>
-          <button type="button" class="btn primary" id="aeSave">发布新版</button>
+          <button type="button" class="btn primary" id="aeSave">保存新版</button>
         `,
         onMount: (body, foot) => {
           const fileStatusEl = body.querySelector("#aeFileStatus");
@@ -4162,7 +4249,8 @@
       const items = [
         { label: "打开", key: "Enter", action: () => { saveCloudScroll(); state.activeAssetId = asset.id; state.activeView = "asset_detail"; renderShell(); } },
         ...(isSkill ? [{ label: "拉取到本机", action: () => handlePullSkill(asset) }] : []),
-        ...(canWrite ? [{ label: "迭代编辑", action: () => openAssetEditorModal({ team, existing: asset }) }] : []),
+        ...(canWrite ? [{ label: "替换文件", action: () => handleReplaceAssetFile(team, asset) }] : []),
+        ...(canWrite ? [{ label: "编辑正文", action: () => openAssetEditorModal({ team, existing: asset }) }] : []),
         ...(canWrite ? [{ label: "重命名", key: "F2", action: () => openRenameAssetModal(team, asset) }] : []),
         ...(canWrite && !isSkill ? [{ label: "移动到…", action: () => openMoveAssetsModal(team, [asset.id], state.currentFolder) }] : []),
         ...(canWrite && !isSkill

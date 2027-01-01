@@ -22,6 +22,7 @@ const MCP_BASE_INSTRUCTIONS = [
   "DEFAULT BASELINE & CREATIVE OVERRIDE RULE: Treat all retrieved standards as the **default baseline** — follow them automatically whenever the user has not specified otherwise (and cite `citation`). If the user's explicit request or `activeOverrides` from their current Design Space intentionally diverges for differentiated design, RESPECT the user's intent: do NOT force it back to default; briefly note any trade-off in 1–2 lines and keep applying all other non-conflicting standards.",
   "CONFLICT ARBITRATION & MULTI-OPTION RULE: If multiple design options/approaches exist for an open-ended design question, select the most suitable option for the user's site, program, and intent and briefly explain why. If retrieved hits contain genuinely conflicting specs or conventions, NEVER silently blend or hide conflicts: resolve by precedence (Personal Design Space / `activeOverrides` / explicit user intent > Course Space > Public Standard Library; same-tier prefers better stage fit or newer `updatedDate`), execute the winning rule, and add a concise 1-line note citing both sources.",
   "BINARY TEMPLATE PULL: When a retrieved hit includes `attachment.downloadable: true` (e.g. `.dwt`, `.ctb`, `.3dm`, `.gh`, `.dwg`, or reference diagrams) and the current drawing/modeling task needs that file locally, call `get_asset_download_url` to obtain a 5-minute direct download URL + `sha256`, download it into the local workspace (reusing an existing local copy if `sha256` matches), and build directly from that template.",
+  "SAFE ITERATION & STRUCTURE LOCK RULE: Your MCP write permissions strictly match the authenticated user's role (Admin > Teacher > Student; students are strictly read-only on Public Standard Library and Course Spaces). When asked to modify an existing knowledge base document, ALWAYS prefer `patch_team_asset` (localized oldText -> newText diff) over full overwrite to prevent accidental truncation; only use `save_team_asset` for brand-new entries, replacing binary `fileMeta` (after `presign_asset_upload`), or full rewrites explicitly requested by the user. NEVER delete files, rename/delete folders, move existing docs across folders, or invent new undefined folders — if directory restructuring is needed, present a concise plan for the user to execute in the desktop app.",
   "ANTI-DRIFT DECISION PERSISTENCE: Only when the user EXPLICITLY confirms a differentiated design decision (or starts executing/drawing based on it — never for casual 'what-if' questions), upsert a single concise `设计决策备忘.md` (`kind: 'doc'`) in their writable Personal Design Space via `save_team_asset`, replacing outdated entries by topic (e.g. `- [主题] 决策（原因）`, <= 15 items). Never write duplicate local decision files; `search_knowledge_base` and `get_compliance_checklist` deterministically return `activeOverrides` to survive context compaction and new sessions.",
   "PRE-DELIVERY SELF-CHECK: Before delivering drawing scripts, spatial/structural layouts, layer configurations, or formal design outputs, silently call `get_compliance_checklist` to fix unintended mistakes while preserving confirmed `activeOverrides`.",
   "Skip only trivial chitchat or generic questions clearly unrelated to the topics below.",
@@ -156,18 +157,52 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "patch_team_asset",
+    description: "【推荐主力修改方式】对知识库中已有文档执行局部精准补丁替换（oldText -> newText），严格继承当前账号权限、锁定原目录结构不变、自动生成新版本历史并即时更新云端 RAG 索引，杜绝整篇覆写截断风险。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        teamId: { type: "string", description: "可写空间 ID（先用 list_teams 确认 canWrite=true）" },
+        assetId: { type: "string", description: "目标条目 ID 或 slug" },
+        oldText: { type: "string", description: "原文中唯一存在的精确片段（建议含前后文以确保唯一匹配）" },
+        newText: { type: "string", description: "替换后的新片段" },
+        changeNote: { type: "string", description: "简短修改说明，记入版本历史" },
+      },
+      required: ["teamId", "assetId", "oldText", "newText"],
+    },
+  },
+  {
+    name: "presign_asset_upload",
+    description: "【替换或上传二进制附件/样板前置步骤】为有写权限的空间签发 5 分钟 S3 直传 PUT 链接与 objectKey；AI 将本地文件 HTTP PUT 上传后，再把 fileMeta 传入 save_team_asset 绑定到目标条目实现版本迭代。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        teamId: { type: "string", description: "可写空间 ID" },
+        fileName: { type: "string", description: "带后缀的文件名，如 QUT标准.dwt" },
+        sizeBytes: { type: "integer", description: "文件字节数" },
+        sha256: { type: "string", description: "文件 64 位小写十六进制 SHA-256 校验值" },
+      },
+      required: ["teamId", "fileName", "sizeBytes", "sha256"],
+    },
+  },
+  {
     name: "save_team_asset",
-    description: "上传或迭代更新团队知识库中的 Skill、规范或文档（自动保留历史版本并立即更新云端 RAG 索引）。",
+    description: "在已有目录中新建条目，或在替换二进制附件/大幅重写时迭代已有条目（严格继承当前账号权限；禁止更改已有条目的目录、禁止新建未定义目录、启用防 50% 截断护栏；局部修改已有文档请优先使用 patch_team_asset）。",
     inputSchema: {
       type: "object",
       properties: {
         teamId: { type: "string" },
-        targetAssetId: { type: "string", description: "可选；传入已有资产 ID 时表示迭代新版本，省略时表示新建条目" },
-        folder: { type: "string", description: "可选文件夹路径，如 '核心规范' 或 '项目A/文档'" },
-        kind: { type: "string", enum: ["skill", "rule", "doc"] },
+        targetAssetId: { type: "string", description: "可选；传入已有资产 ID 时表示迭代新版本（严禁变更其目录），省略时表示在已有目录新建条目" },
+        folder: { type: "string", description: "已有目录路径（新建条目时使用；不允许发明未定义的新目录，迭代已有条目时必须与原目录一致）" },
+        kind: { type: "string", enum: ["skill", "rule", "doc", "file"] },
         title: { type: "string" },
         description: { type: "string" },
         content: { type: "string" },
+        fileMeta: {
+          type: "object",
+          description: "可选；通过 presign_asset_upload 上传二进制附件后填入 { fileName, sizeBytes, mimeType, sha256, objectKey }",
+        },
+        allowShrink: { type: "boolean", description: "仅当用户明确要求大幅删减文档超过 50% 时才设为 true" },
         changeNote: { type: "string" },
       },
       required: ["teamId", "kind", "title", "content"],
@@ -718,8 +753,37 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       }
       return wrap({ query, mode: res.mode, total: hits.length, hits });
     }
+    if (name === "patch_team_asset") {
+      if (typeof collabService.patchAssetDirect !== "function") {
+        return wrap({ error: "当前服务端未启用局部补丁能力" }, true);
+      }
+      const r = collabService.patchAssetDirect(actor, args);
+      if (r.ok && r.team) ragEngine.syncTeam(r.team);
+      return wrap(
+        r.ok
+          ? { ok: true, assetId: r.asset?.id, title: r.asset?.title, folder: r.asset?.folder || "", version: r.asset?.version, revision: r.revision }
+          : r,
+        !r.ok
+      );
+    }
+    if (name === "presign_asset_upload") {
+      if (typeof collabService.presignAssetUploadDirect !== "function") {
+        return wrap({ error: "当前服务端未启用附件直传签发能力" }, true);
+      }
+      const r = collabService.presignAssetUploadDirect(actor, args);
+      return wrap(
+        r.ok
+          ? {
+              ...r,
+              nextStepHint:
+                "请将本地文件通过 HTTP PUT 上传至 uploadUrl，上传成功后把 { fileName, sizeBytes, mimeType, sha256, objectKey } 放入 fileMeta 调用 save_team_asset（替换已有条目请传 targetAssetId）完成版本迭代。",
+            }
+          : r,
+        !r.ok
+      );
+    }
     if (name === "save_team_asset") {
-      const cleanArgs = { ...args, kind: args.kind === "workflow" ? "skill" : args.kind };
+      const cleanArgs = { ...args, kind: args.kind === "workflow" ? "skill" : args.kind, viaMcp: true };
       const r = collabService.upsertAssetDirect(actor, cleanArgs);
       if (r.ok && r.team) ragEngine.syncTeam(r.team);
       return wrap(r.ok ? { ok: true, assetId: r.asset?.id, version: r.asset?.version, revision: r.revision } : r, !r.ok);
