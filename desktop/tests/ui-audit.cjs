@@ -185,7 +185,7 @@ function startMockServer() {
       res.end(JSON.stringify({ ok: true, data }));
     };
 
-    if (url.pathname === "/api/collab/me") {
+    if (url.pathname === "/api/me") {
       return send(200, {
         user: { uid: "1", username: "linzy", displayName: "林致远", globalRole: "admin", globalRoleLabel: "管理员", isPlatformAdmin: true, isBootstrapAdmin: true },
         teams: [
@@ -194,7 +194,7 @@ function startMockServer() {
         ],
       });
     }
-    if (url.pathname === "/api/collab/admin/users") {
+    if (url.pathname === "/api/admin/users") {
       return send(200, {
         users: [
           { uid: "1", displayName: "林致远", globalRole: "admin", globalRoleLabel: "管理员", isBootstrapAdmin: true, school: "青岛理工大学", teamCount: 2, updatedAt: now - 600000 },
@@ -206,8 +206,8 @@ function startMockServer() {
         ],
       });
     }
-    if (url.pathname === `/api/collab/teams/${stdTeam.id}`) return send(200, { team: stdTeam });
-    if (url.pathname === `/api/collab/teams/${stdTeam.id}/rag/status`) {
+    if (url.pathname === `/api/spaces/${stdTeam.id}`) return send(200, { team: stdTeam });
+    if (url.pathname === `/api/spaces/${stdTeam.id}/rag/status`) {
       return send(200, {
         teamId: stdTeam.id,
         totalAssets: 2,
@@ -220,8 +220,8 @@ function startMockServer() {
         docs: { s1: { chunkCount: 2, version: 2 }, s2: { chunkCount: 2, version: 2 } },
       });
     }
-    if (url.pathname === `/api/collab/teams/${team.id}`) return send(200, { team });
-    if (url.pathname === `/api/collab/teams/${team.id}/rag/status`) {
+    if (url.pathname === `/api/spaces/${team.id}`) return send(200, { team });
+    if (url.pathname === `/api/spaces/${team.id}/rag/status`) {
       return send(200, {
         teamId: team.id,
         totalAssets: 3,
@@ -266,7 +266,7 @@ function startMockServer() {
         ],
       });
     }
-    if (url.pathname === `/api/collab/teams/${team.id}/rag/insights`) {
+    if (url.pathname === `/api/spaces/${team.id}/rag/insights`) {
       return send(200, {
         teamId: team.id,
         totalSearches: 14,
@@ -286,7 +286,7 @@ function startMockServer() {
         ],
       });
     }
-    if (url.pathname === `/api/collab/teams/${team.id}/rag/search` && req.method === "POST") {
+    if (url.pathname === `/api/spaces/${team.id}/rag/search` && req.method === "POST") {
       return send(200, {
         query: "发布 核查 回滚",
         mode: "hybrid",
@@ -316,7 +316,7 @@ function startMockServer() {
     }
     if (url.pathname === "/api/auth/tokens" && req.method === "GET") return send(200, { tokens });
     if (url.pathname === "/api/auth/tokens" && req.method === "POST") {
-      const created = { id: "pat_new", name: "Agent-Test", prefix: "th_pat_new999…", token: "th_pat_new999_mock_secret_token", createdAt: Date.now(), lastUsedAt: 0 };
+      const created = { id: "pat_new", name: "Agent-Test", prefix: "qar_pat_new999…", token: "qar_pat_new999_mock_secret_token", createdAt: Date.now(), lastUsedAt: 0 };
       tokens.unshift({ id: created.id, name: created.name, prefix: created.prefix, createdAt: created.createdAt, lastUsedAt: 0 });
       return send(200, created);
     }
@@ -374,15 +374,13 @@ async function snap(win, name) {
 (async () => {
   const { server, port } = await startMockServer();
   fs.writeFileSync(
-    path.join(tmpDir, "cocollab-sidebar-state.json"),
+    path.join(tmpDir, "qut-arag-state.json"),
     JSON.stringify({
       serverUrl: `http://127.0.0.1:${port}`,
-      authMode: "standalone",
       token: "mock-token",
       user: { uid: "1", username: "linzy", displayName: "林致远" },
       activeTeamId: "team-demo-1",
       skillTargets: ["universal"],
-      windowMode: "drawer",
       pinned: false,
     }),
     "utf8"
@@ -397,6 +395,9 @@ async function snap(win, name) {
     await delay(150);
   }
   assert.ok(win, "Sidebar BrowserWindow did not open");
+  win.webContents.on("console-message", (_ev, lvl, msg, line) => {
+    if (lvl >= 2) console.error(`[RENDERER:${lvl}] L${line}:`, msg);
+  });
   await delay(1000);
 
   // 1. Knowledge Base (Folder File Manager) + Skills tab manual pull
@@ -444,7 +445,7 @@ async function snap(win, name) {
   const codexCfg = path.join(tmpHome, ".codex", "config.toml");
   const codexRule = path.join(tmpHome, ".codex", "AGENTS.md");
   assert.ok(fs.existsSync(codexCfg), "One-click MCP import did not write Codex config.toml");
-  assert.ok(fs.readFileSync(codexCfg, "utf8").includes("[mcp_servers.cocollab]"));
+  assert.ok(fs.readFileSync(codexCfg, "utf8").includes("[mcp_servers.qut-arag]"));
   assert.ok(fs.existsSync(codexRule), "One-click MCP import did not write Codex global AGENTS.md rule");
   assert.ok(fs.readFileSync(codexRule, "utf8").includes("search_knowledge_base"));
   await auditViewport(win, "06-mcp");

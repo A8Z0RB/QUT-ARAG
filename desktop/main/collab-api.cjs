@@ -1,25 +1,25 @@
 /**
- * Shared Cocollab Collaboration API Client
- * Used across Cocollab editions so account auth, team cloud assets,
- * branching, 3-way merge, rollback, PAT & Remote MCP stay consistent.
+ * QUT-ARAG Standalone HTTP API Client
+ * Cleanly decoupled from legacy harness — speaks pure QUT-ARAG /api/* endpoints.
  */
 
-const DEFAULT_SERVER_URL = "https://api.cocollab.top";
+const DEFAULT_SERVER_URL = "https://cocollab.top/arag";
 
 function normalizeBaseUrl(raw) {
   return String(raw || DEFAULT_SERVER_URL).trim().replace(/\/+$/, "");
 }
 
-function isStandaloneServerUrl(serverUrl, authMode = "") {
-  if (authMode === "standalone") return true;
-  const u = String(serverUrl || "");
-  return /\/team-api\/?$/i.test(u) || /^http:\/\/127\.0\.0\.1:/i.test(u);
+function isStandaloneServerUrl() {
+  return true;
 }
 
-function normalizeCollabPath(apiPath, { standalone = false } = {}) {
-  const p = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
-  if (standalone) return p.replace(/^\/client-api\/collab/, "/api/collab");
-  return p.replace(/^\/api\/collab/, "/client-api/collab");
+function normalizeCollabPath(apiPath) {
+  let p = String(apiPath || "").trim();
+  if (!p.startsWith("/")) p = `/${p}`;
+  p = p.replace(/^\/client-api\/collab(?=\/|$)/, "/api");
+  p = p.replace(/^\/api\/collab(?=\/|$)/, "/api");
+  p = p.replace(/^\/api\/teams(?=\/|$)/, "/api/spaces");
+  return p;
 }
 
 function createCollabApiClient({ getConfig, fetchImpl = globalThis.fetch } = {}) {
@@ -30,7 +30,6 @@ function createCollabApiClient({ getConfig, fetchImpl = globalThis.fetch } = {})
     const url = `${base}${cleanPath}`;
     const reqHeaders = {
       ...(cfg.token ? { Authorization: `Bearer ${cfg.token}` } : {}),
-      ...(cfg.displayName ? { "X-Cocollab-User": encodeURIComponent(cfg.displayName) } : {}),
       ...headers,
     };
     if (body !== undefined && rawBody === undefined) {
@@ -60,18 +59,17 @@ function createCollabApiClient({ getConfig, fetchImpl = globalThis.fetch } = {})
   }
 
   function isStandalone() {
-    const cfg = getConfig() || {};
-    return isStandaloneServerUrl(cfg.serverUrl, cfg.authMode);
+    return true;
   }
 
-  function collabCall(path, { method = "GET", body } = {}) {
-    return request(normalizeCollabPath(path, { standalone: isStandalone() }), { method, body });
+  function collabCall(p, { method = "GET", body } = {}) {
+    return request(normalizeCollabPath(p), { method, body });
   }
 
   function getMcpEndpointUrl() {
     const cfg = getConfig() || {};
     const base = normalizeBaseUrl(cfg.serverUrl);
-    return `${base}${isStandalone() ? "/api/mcp" : "/client-api/collab/mcp"}`;
+    return `${base}/api/mcp`;
   }
 
   return {

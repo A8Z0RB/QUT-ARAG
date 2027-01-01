@@ -6,11 +6,12 @@
   "description": "QUT-ARAG — 青岛理工大学建筑知识库与跨 AI 客户端 MCP 规范底座",
   "main": "desktop/main/main.cjs",
   "scripts": {
+    "server": "node server/index.mjs",
     "dev": "electron .",
-    "test:server": "node --test server/rag-engine.test.mjs",
+    "test:server": "node --test server/server.test.mjs server/rag-engine.test.mjs",
     "test:desktop": "node --test desktop/tests/desktop.test.cjs",
     "test:ui": "electron --no-sandbox desktop/tests/ui-audit.cjs",
-    "test": "node --test server/rag-engine.test.mjs && node --test desktop/tests/desktop.test.cjs",
+    "test": "node --test server/server.test.mjs server/rag-engine.test.mjs && node --test desktop/tests/desktop.test.cjs",
     "build:win": "electron-builder --config electron-builder.yml --win --dir",
     "build:win:installer": "electron-builder --config electron-builder.yml --win"
   },

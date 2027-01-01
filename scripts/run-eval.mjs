@@ -43,7 +43,7 @@ const CASES = [
 function resolveMcpAuth() {
   if (process.env.QUT_ARAG_TOKEN) {
     return {
-      url: process.env.QUT_ARAG_URL || "https://api.cocollab.top/client-api/collab/mcp",
+      url: process.env.QUT_ARAG_URL || "https://cocollab.top/arag/api/mcp",
       auth: process.env.QUT_ARAG_TOKEN.startsWith("Bearer ") ? process.env.QUT_ARAG_TOKEN : `Bearer ${process.env.QUT_ARAG_TOKEN}`,
     };
   }
@@ -56,7 +56,7 @@ function resolveMcpAuth() {
     if (!fs.existsSync(fp)) continue;
     try {
       const json = JSON.parse(fs.readFileSync(fp, "utf8"));
-      const srv = json?.mcpServers?.cocollab;
+      const srv = json?.mcpServers?.["qut-arag"] || json?.mcpServers?.cocollab;
       const url = srv?.serverUrl || srv?.url;
       const auth = srv?.headers?.Authorization;
       if (url && auth) return { url, auth };

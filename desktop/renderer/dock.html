@@ -55,27 +55,20 @@
           </div>
         </div>
         <div class="field">
-          <label class="field-label" for="authUser">账号</label>
+          <label class="field-label" for="authUser">账号 / 学号</label>
           <input id="authUser" type="text" autocomplete="username" />
         </div>
-        <div class="field" id="authEmailWrap" style="display:none;">
-          <label class="field-label" for="authEmail">邮箱</label>
-          <div class="row-flex">
-            <input id="authEmail" type="text" autocomplete="email" />
-            <button type="button" id="btnSendCode" class="btn sm">发验证码</button>
-          </div>
-        </div>
-        <div class="field" id="authCodeWrap" style="display:none;">
-          <label class="field-label" for="authCode">邮箱验证码</label>
-          <input id="authCode" type="text" />
-        </div>
         <div class="field" id="authNickField" style="display:none;">
-          <label class="field-label" for="authNick">显示名称</label>
+          <label class="field-label" for="authNick">姓名</label>
           <input id="authNick" type="text" />
         </div>
         <div class="field">
           <label class="field-label" for="authPass">密码</label>
           <input id="authPass" type="password" autocomplete="current-password" />
+        </div>
+        <div class="field" id="authRegCodeField" style="display:none;">
+          <label class="field-label" for="authRegCode">校园注册口令</label>
+          <input id="authRegCode" type="text" />
         </div>
         <div id="authErr" class="micro" style="color:var(--cc-err);margin-bottom:8px;min-height:16px;"></div>
         <button type="button" id="btnAuthSubmit" class="btn primary" style="width:100%;">登录</button>

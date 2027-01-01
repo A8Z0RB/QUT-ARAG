@@ -99,4 +99,9 @@
   - **教师 (`teacher`)**：通过管理员任命或输入教师认证码自助升级；可创建面向班级的**课程空间**（`studioKind: "course"`，授课教师/管理员可写，加入的学生纯只读）；对公共标准库默认只读（不引入投稿审批流 UI），可查看标准库检索日志/盲区并执行冲突检测。
   - **学生 (`student`)**：新注册默认角色；只读使用公共标准库与所加入的课程空间（含 MCP 检索与样板下载），可不限数量自建个人/小组设计空间存放方案资料与 AI 差异化 `设计决策备忘.md`。
   - **MCP 三层优先级与权限对齐**：AI 代理（PAT）严格继承账号本人写权限，严禁学生端 AI 写入公共标准库或课程空间；检索与自检自动合并三层并按「个人空间 / `activeOverrides` > 课程空间 > 公共标准库」裁决。
-- **理由**：彻底隔离学院公共基准、课程导师规范与学生个人方案，零审批负担，界面按角色自动做减法。
+### ADR-012：与旧 Harness 架构彻底切割，实现 100% 自包含独立部署（2027-01-01）
+- **决策**：
+  1. **服务端独立与大瘦身**：删除原 4,550 行寄生于旧 Harness BFF 的 `server/collab-service.mjs`，拆分为零依赖纯 Node 22 独立栈：`server/index.mjs`（HTTP 入口）、`server/auth-service.mjs`（账号/学号 + 密码 `scrypt` + HMAC 令牌 + 可选 `CAMPUS_REGISTER_CODE`）、`server/space-service.mjs`（三角色 RBAC + 三层空间 + S3/WebDAV + 历史回滚）、`server/s3-signer.mjs`、`server/rag-engine.mjs`、`server/mcp-extension.mjs`，并配套 `Dockerfile`、`docker-compose.yml`、`.env.example`。
+  2. **独立生产容器**：在 VPS 上新建 `/opt/qut-arag/` 与独立容器 `qut-arag-server`（`127.0.0.1:8795`，`mem_limit: 128m`），通过 Caddy `https://cocollab.top/arag/*` 对外提供独立 HTTPS 服务，完全脱离 `new-api` 与 `gateway-client-bff`；无损迁移既有公共标准库、缤纷云 S4 加密密钥与 70 条已预热向量索引。
+  3. **全面去 Cocollab 化**：桌面端默认直连 `https://cocollab.top/arag`，MCP 服务标识改为 `qut-arag`、PAT 前缀改为 `qar_pat_`、全局规则围栏改为 `QUT-ARAG:MCP_RULE:START/END`，并在一键导入/移除时自动清理历史 `cocollab` 配置条目避免冲突。
+- **理由**：彻底摆脱商业中转站/余额/模型代理/分支审批的历史包袱，使 `QUT-ARAG` 成为任何建筑学院都能一键 `docker compose up -d` 自托管的纯净开源知识库。

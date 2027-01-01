@@ -6,15 +6,15 @@ const path = require("node:path");
 const { createCollabApiClient, DEFAULT_SERVER_URL } = require("../main/collab-api.cjs");
 const mcpInstaller = require("../main/mcp-installer.cjs");
 
-test("shared collab-api builds unified Cocollab MCP endpoints without zip export", () => {
-  const unified = createCollabApiClient({ getConfig: () => ({ serverUrl: DEFAULT_SERVER_URL, token: "sk-fauto1-x" }) });
-  assert.equal(unified.isStandalone(), false);
-  assert.equal(unified.getMcpEndpointUrl(), "https://api.cocollab.top/client-api/collab/mcp");
-  assert.equal("getExportZipUrl" in unified, false);
+test("standalone API client builds clean QUT-ARAG /api/mcp endpoints without legacy harness duality", () => {
+  const prod = createCollabApiClient({ getConfig: () => ({ serverUrl: DEFAULT_SERVER_URL, token: "qar_tok_x" }) });
+  assert.equal(prod.isStandalone(), true);
+  assert.equal(prod.getMcpEndpointUrl(), `${DEFAULT_SERVER_URL}/api/mcp`);
+  assert.equal("getExportZipUrl" in prod, false);
 
-  const standalone = createCollabApiClient({ getConfig: () => ({ serverUrl: "http://127.0.0.1:8795", authMode: "standalone" }) });
-  assert.equal(standalone.isStandalone(), true);
-  assert.equal(standalone.getMcpEndpointUrl(), "http://127.0.0.1:8795/api/mcp");
+  const local = createCollabApiClient({ getConfig: () => ({ serverUrl: "http://127.0.0.1:8795" }) });
+  assert.equal(local.isStandalone(), true);
+  assert.equal(local.getMcpEndpointUrl(), "http://127.0.0.1:8795/api/mcp");
 });
 
 test("Sidebar is branchless storage-compute split with manual Skill pull/upload and zero auto-sync", () => {
@@ -54,61 +54,72 @@ test("Sidebar is branchless storage-compute split with manual Skill pull/upload 
   assert.ok(dockJs.includes("get_compliance_checklist"));
 });
 
-test("mcp-installer non-destructively installs, updates, and removes Codex TOML and JSON client configs", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cocollab-mcp-inst-"));
+test("mcp-installer installs qut-arag cleanly, auto-cleans legacy cocollab entries, and preserves user configs", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "qut-arag-mcp-inst-"));
   try {
-    // Seed existing Codex config.toml with unrelated servers
+    // Seed existing Codex config.toml with unrelated server + legacy cocollab entry
     const codexDir = path.join(home, ".codex");
     fs.mkdirSync(codexDir, { recursive: true });
     const codexPath = path.join(codexDir, "config.toml");
     fs.writeFileSync(
       codexPath,
-      '[mcp_servers.existing]\ncommand = "node"\nargs = ["server.js"]\n',
+      '[mcp_servers.existing]\ncommand = "node"\nargs = ["server.js"]\n\n[mcp_servers.cocollab]\nurl = "https://old.example/mcp"\n',
       "utf8"
     );
 
-    // Seed existing WorkBuddy .mcp.json with unrelated server
+    // Seed existing WorkBuddy .mcp.json with unrelated server + legacy cocollab
     const wbDir = path.join(home, ".workbuddy");
     fs.mkdirSync(wbDir, { recursive: true });
     const wbPath = path.join(wbDir, ".mcp.json");
-    fs.writeFileSync(wbPath, JSON.stringify({ mcpServers: { other: { url: "https://example.com" } } }, null, 2), "utf8");
+    fs.writeFileSync(
+      wbPath,
+      JSON.stringify({ mcpServers: { other: { url: "https://example.com" }, cocollab: { url: "https://old.example/mcp" } } }, null, 2),
+      "utf8"
+    );
 
-    // Seed existing Codex AGENTS.md with user's own global rule
+    // Seed existing Codex AGENTS.md with user's own global rule + legacy cocollab rule fence
     const codexRulePath = path.join(codexDir, "AGENTS.md");
-    fs.writeFileSync(codexRulePath, "# My Personal Rules\nAlways reply in concise Chinese.\n", "utf8");
+    fs.writeFileSync(
+      codexRulePath,
+      "# My Personal Rules\nAlways reply in concise Chinese.\n\n<!-- COCOLLAB:MCP_RULE:START -->\nold rule\n<!-- COCOLLAB:MCP_RULE:END -->\n",
+      "utf8"
+    );
 
-    const url = "https://api.cocollab.top/client-api/collab/mcp";
-    mcpInstaller.installMcpToClient({ clientId: "codex", mcpUrl: url, token: "th_pat_tok1", overrideHome: home });
-    mcpInstaller.installMcpToClient({ clientId: "antigravity", mcpUrl: url, token: "th_pat_tok1", overrideHome: home });
-    mcpInstaller.installMcpToClient({ clientId: "workbuddy", mcpUrl: url, token: "th_pat_tok1", overrideHome: home });
+    const url = "https://cocollab.top/arag/api/mcp";
+    mcpInstaller.installMcpToClient({ clientId: "codex", mcpUrl: url, token: "qar_pat_tok1", overrideHome: home });
+    mcpInstaller.installMcpToClient({ clientId: "antigravity", mcpUrl: url, token: "qar_pat_tok1", overrideHome: home });
+    mcpInstaller.installMcpToClient({ clientId: "workbuddy", mcpUrl: url, token: "qar_pat_tok1", overrideHome: home });
 
     const codexText = fs.readFileSync(codexPath, "utf8");
     assert.ok(codexText.includes("[mcp_servers.existing]"));
-    assert.ok(codexText.includes("[mcp_servers.cocollab]"));
-    assert.ok(codexText.includes("th_pat_tok1"));
+    assert.ok(codexText.includes("[mcp_servers.qut-arag]"));
+    assert.equal(codexText.includes("[mcp_servers.cocollab]"), false);
+    assert.ok(codexText.includes("qar_pat_tok1"));
 
-    // Verify fenced global trigger rule preserved user's existing AGENTS.md content
+    // Verify fenced global trigger rule preserved user's existing AGENTS.md content and cleaned legacy fence
     const codexRuleText = fs.readFileSync(codexRulePath, "utf8");
     assert.ok(codexRuleText.includes("My Personal Rules"));
     assert.ok(codexRuleText.includes(mcpInstaller.RULE_FENCE_START));
+    assert.equal(codexRuleText.includes("COCOLLAB:MCP_RULE:START"), false);
     assert.ok(codexRuleText.includes("search_knowledge_base"));
 
     // Update token cleanly without duplicating section or rule fence
-    mcpInstaller.installMcpToClient({ clientId: "codex", mcpUrl: url, token: "th_pat_tok2", overrideHome: home });
+    mcpInstaller.installMcpToClient({ clientId: "codex", mcpUrl: url, token: "qar_pat_tok2", overrideHome: home });
     const codexText2 = fs.readFileSync(codexPath, "utf8");
-    assert.equal(codexText2.match(/\[mcp_servers\.cocollab\]/g).length, 1);
-    assert.ok(codexText2.includes("th_pat_tok2"));
+    assert.equal(codexText2.match(/\[mcp_servers\.qut-arag\]/g).length, 1);
+    assert.ok(codexText2.includes("qar_pat_tok2"));
     assert.ok(codexText2.includes("[mcp_servers.existing]"));
-    assert.equal(fs.readFileSync(codexRulePath, "utf8").match(/COCOLLAB:MCP_RULE:START/g).length, 1);
+    assert.equal(fs.readFileSync(codexRulePath, "utf8").match(/QUT-ARAG:MCP_RULE:START/g).length, 1);
 
     const wbJson = JSON.parse(fs.readFileSync(wbPath, "utf8"));
     assert.ok(wbJson.mcpServers.other);
-    assert.equal(wbJson.mcpServers.cocollab.url, url);
-    assert.equal(wbJson.mcpServers.cocollab.headers.Authorization, "Bearer th_pat_tok1");
+    assert.equal(Boolean(wbJson.mcpServers.cocollab), false);
+    assert.equal(wbJson.mcpServers["qut-arag"].url, url);
+    assert.equal(wbJson.mcpServers["qut-arag"].headers.Authorization, "Bearer qar_pat_tok1");
     assert.ok(fs.readFileSync(path.join(wbDir, "USER.md"), "utf8").includes("search_knowledge_base"));
 
     const agyJson = JSON.parse(fs.readFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), "utf8"));
-    assert.equal(agyJson.mcpServers.cocollab.url, url);
+    assert.equal(agyJson.mcpServers["qut-arag"].url, url);
     assert.ok(fs.readFileSync(path.join(home, ".gemini", "config", "GEMINI.md"), "utf8").includes("search_knowledge_base"));
 
     const clients = mcpInstaller.inspectMcpClients({ overrideHome: home });
@@ -121,13 +132,13 @@ test("mcp-installer non-destructively installs, updates, and removes Codex TOML 
     mcpInstaller.uninstallMcpFromClient({ clientId: "codex", overrideHome: home });
     mcpInstaller.uninstallMcpFromClient({ clientId: "workbuddy", overrideHome: home });
     assert.ok(fs.readFileSync(codexPath, "utf8").includes("[mcp_servers.existing]"));
-    assert.equal(fs.readFileSync(codexPath, "utf8").includes("[mcp_servers.cocollab]"), false);
+    assert.equal(fs.readFileSync(codexPath, "utf8").includes("[mcp_servers.qut-arag]"), false);
     const codexRuleAfter = fs.readFileSync(codexRulePath, "utf8");
     assert.ok(codexRuleAfter.includes("My Personal Rules"));
-    assert.equal(codexRuleAfter.includes("COCOLLAB:MCP_RULE:START"), false);
+    assert.equal(codexRuleAfter.includes("QUT-ARAG:MCP_RULE:START"), false);
     const wbAfter = JSON.parse(fs.readFileSync(wbPath, "utf8"));
     assert.ok(wbAfter.mcpServers.other);
-    assert.equal(Boolean(wbAfter.mcpServers.cocollab), false);
+    assert.equal(Boolean(wbAfter.mcpServers["qut-arag"]), false);
 
     // Dry-run restart contract for all supported clients
     for (const id of ["codex", "antigravity", "workbuddy", "claude", "cursor", "windsurf"]) {

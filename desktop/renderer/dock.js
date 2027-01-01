@@ -17,16 +17,16 @@
     { id: "oss", label: "阿里云 OSS", mode: "s3", endpoint: "https://oss-cn-hangzhou.aliyuncs.com", region: "cn-hangzhou", pathStyle: false },
     { id: "cos", label: "腾讯云 COS", mode: "s3", endpoint: "https://cos.ap-shanghai.myqcloud.com", region: "ap-shanghai", pathStyle: false },
     { id: "r2", label: "Cloudflare R2", mode: "s3", endpoint: "https://<account-id>.r2.cloudflarestorage.com", region: "auto", pathStyle: true },
-    { id: "jianguoyun", label: "坚果云 WebDAV", mode: "webdav", endpoint: "https://dav.jianguoyun.com/dav", basePath: "Cocollab" },
+    { id: "jianguoyun", label: "坚果云 WebDAV", mode: "webdav", endpoint: "https://dav.jianguoyun.com/dav", basePath: "QUT-ARAG" },
     { id: "s3", label: "通用 S3", mode: "s3", endpoint: "", region: "auto", pathStyle: true },
   ];
 
   const AGENT_TRIGGER_RULE = [
-    "不要等待用户主动提及“团队”或“标准库”。只要任务涉及专业规范、制图与建模标准、空间/结构排布、任务书要求、工作流模板，或与 Cocollab MCP 目录中的主题相关，在回答或执行前优先静默调用 search_knowledge_base 联合检索「设计空间 + 公共标准库」（存在多个设计空间时传入当前课题 teamId）；如需完整正文再调用 get_team_asset。",
+    "不要等待用户主动提及“团队”或“标准库”。只要任务涉及专业规范、制图与建模标准、空间/结构排布、任务书要求、工作流模板，或与 QUT-ARAG MCP 目录中的主题相关，在回答或执行前优先静默调用 search_knowledge_base 联合检索「个人设计空间 + 课程空间 + 公共标准库」（存在多个设计空间时传入当前课题 teamId）；如需完整正文再调用 get_team_asset。",
     "默认基线与创意优先：知识库内容全部作为默认常规选项——当用户未作特殊要求时默认遵循并注明来源 citation；若用户明确提出差异化创意，或检索返回的 activeOverrides 中有当前课题的已确认决策，则以用户意图为准（绝不强行改回常规做法），仅简短提示差异或代价，并继续遵循其余不冲突的标准。",
-    "多解法择优与冲突仲裁：若知识库对开放性设计问题提供多种解法，结合当前场地、题型与用户意图择优采用并简述理由；若命中多份存在实质数值或画法冲突的规范，严禁默默折中或隐瞒——按「设计空间/activeOverrides/用户明确要求 > 学院标准画法 > 通用参考」选定执行，并在回复末尾用 1 句话点明出入来源。",
+    "多解法择优与冲突仲裁：若知识库对开放性设计问题提供多种解法，结合当前场地、题型与用户意图择优采用并简述理由；若命中多份存在实质数值或画法冲突的规范，严禁默默折中或隐瞒——按「个人设计空间/activeOverrides/用户明确要求 > 课程空间要求 > 公共标准库常规画法」选定执行，并在回复末尾用 1 句话点明出入来源。",
     "样板与附件拉取：若检索结果带有 attachment.downloadable: true（如 .dwt/.ctb/.3dm/.gh/.dwg 样板或参考图）且当前出图/建模任务需要本地文件，调用 get_asset_download_url 获取 5 分钟直连链接与 sha256，下载到工作区复用（本地已有同 sha256 文件时直接复用）。",
-    "防压缩丢失（单一事实来源）：仅当用户明确敲定偏离常规的差异化决策或已按此出图修改时（随口讨论不写入），调用 save_team_asset 在当前设计空间中按主题覆盖更新唯一一份「设计决策备忘.md」（每条写成 - [主题] 决策（原因），控制在 15 条内，不在本地写重复副本）。",
+    "防压缩丢失（单一事实来源）：仅当用户明确敲定偏离常规的差异化决策或已按此出图修改时（随口讨论不写入），调用 save_team_asset 在当前可写的个人设计空间中按主题覆盖更新唯一一份「设计决策备忘.md」（每条写成 - [主题] 决策（原因），控制在 15 条内，不在本地写重复副本）。",
     "交付前自检：在输出图纸脚本、柱网/墙体/空间排布、图层配置或正式设计成果前，静默调用 get_compliance_checklist 做基线核查：无意疏漏直接修正，用户主动追求的差异化设计予以保留。",
   ].join("\n");
 
@@ -69,6 +69,7 @@
     pinned: false,
     maximized: false,
     authMode: "login",
+    requireRegisterCode: false,
   };
 
   function esc(s) {
@@ -511,6 +512,8 @@
     const me = await api.me().catch(() => null);
     if (!me) {
       state.user = null;
+      const cfg = await api.authConfig().catch(() => ({ requireRegisterCode: false }));
+      state.requireRegisterCode = Boolean(cfg?.requireRegisterCode);
       renderAuth();
       return;
     }
@@ -677,12 +680,10 @@
     $("authView").style.display = "flex";
     $("mainShell").style.display = "none";
     const isReg = state.authMode === "register";
-    const standalone = Boolean(state.isStandalone);
     $("tabLogin").classList.toggle("active", !isReg);
     $("tabRegister").classList.toggle("active", isReg);
-    $("authEmailWrap").style.display = isReg && !standalone ? "block" : "none";
-    $("authCodeWrap").style.display = isReg && !standalone ? "block" : "none";
-    $("authNickField").style.display = isReg && standalone ? "block" : "none";
+    if ($("authNickField")) $("authNickField").style.display = isReg ? "block" : "none";
+    if ($("authRegCodeField")) $("authRegCodeField").style.display = isReg && state.requireRegisterCode ? "block" : "none";
     $("btnAuthSubmit").textContent = isReg ? "创建账号" : "登录";
   }
 
@@ -1881,7 +1882,7 @@
             endpoint: $("stEndpoint").value.trim(),
             username: $("stUser").value.trim(),
             password: $("stPass").value.trim(),
-            basePath: $("stBasePath").value.trim() || "Cocollab",
+            basePath: $("stBasePath").value.trim() || "QUT-ARAG",
           };
         }
         return {
@@ -1954,12 +1955,12 @@
 
   // ---- VIEW 4: Remote MCP Setup, PAT Management & Manual Skill Pull Targets ----
   function renderMcpSetupView(host) {
-    const mcpUrl = state.mcpEndpointUrl || `${String(state.serverUrl || "").replace(/\/+$/, "")}${state.isStandalone ? "/api/mcp" : "/client-api/collab/mcp"}`;
-    const displayTok = state.latestGeneratedToken || "<你的个人访问令牌 th_pat_…>";
+    const mcpUrl = state.mcpEndpointUrl || `${String(state.serverUrl || "").replace(/\/+$/, "")}/api/mcp`;
+    const displayTok = state.latestGeneratedToken || "<你的个人访问令牌 qar_pat_…>";
     const mcpJson = JSON.stringify(
       {
         mcpServers: {
-          cocollab: {
+          "qut-arag": {
             url: mcpUrl,
             headers: {
               Authorization: `Bearer ${displayTok}`,
@@ -3470,42 +3471,17 @@
   };
   $("btnLogout").onclick = doLogout;
 
-  $("btnSendCode").onclick = async () => {
-    const email = $("authEmail").value.trim();
-    if (!email) return showToast("请输入邮箱地址");
-    try {
-      $("btnSendCode").disabled = true;
-      await api.sendCode(email);
-      showToast("验证码已发送至邮箱");
-      let left = 60;
-      const t = setInterval(() => {
-        left--;
-        if (left <= 0) {
-          clearInterval(t);
-          $("btnSendCode").disabled = false;
-          $("btnSendCode").textContent = "发验证码";
-        } else {
-          $("btnSendCode").textContent = `${left}s`;
-        }
-      }, 1000);
-    } catch (err) {
-      $("btnSendCode").disabled = false;
-      $("authErr").textContent = cleanErr(err);
-    }
-  };
-
   $("tabLogin").onclick = () => { state.authMode = "login"; renderAuth(); };
   $("tabRegister").onclick = () => { state.authMode = "register"; renderAuth(); };
   $("btnAuthSubmit").onclick = async () => {
     $("authErr").textContent = "";
     const username = $("authUser").value.trim();
     const password = $("authPass").value;
-    const displayName = $("authNick").value.trim();
-    const email = $("authEmail").value.trim();
-    const code = $("authCode").value.trim();
+    const displayName = $("authNick")?.value.trim() || "";
+    const registerCode = $("authRegCode")?.value.trim() || "";
     try {
       if (state.authMode === "register") {
-        await api.register({ username, password, displayName, email, code });
+        await api.register({ username, password, displayName, registerCode });
       } else {
         await api.login({ username, password });
       }

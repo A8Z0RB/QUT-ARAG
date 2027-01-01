@@ -9,22 +9,26 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const RULE_FENCE_START = "<!-- COCOLLAB:MCP_RULE:START -->";
-const RULE_FENCE_END = "<!-- COCOLLAB:MCP_RULE:END -->";
+const SERVER_KEY = "qut-arag";
+const LEGACY_SERVER_KEY = "cocollab";
+const RULE_FENCE_START = "<!-- QUT-ARAG:MCP_RULE:START -->";
+const RULE_FENCE_END = "<!-- QUT-ARAG:MCP_RULE:END -->";
+const LEGACY_RULE_FENCE_START = "<!-- COCOLLAB:MCP_RULE:START -->";
+const LEGACY_RULE_FENCE_END = "<!-- COCOLLAB:MCP_RULE:END -->";
 
 const SEAMLESS_GLOBAL_TRIGGER_RULE = [
-  "## Cocollab 云端知识库与默认规范规则",
-  "- 不要等待用户主动提及“团队”或“标准库”。只要任务涉及专业规范、制图与建模标准、空间/结构排布、任务书要求、工作流模板，或与 Cocollab MCP 目录中的主题相关，在回答或执行前优先静默调用 `search_knowledge_base` 联合检索「设计空间 + 公共标准库」（存在多个设计空间时传入当前课题 `teamId`）；如需完整正文再调用 `get_team_asset`。",
+  "## QUT-ARAG 建筑知识库与默认规范规则",
+  "- 不要等待用户主动提及“团队”或“标准库”。只要任务涉及专业规范、制图与建模标准、空间/结构排布、任务书要求、工作流模板，或与 QUT-ARAG MCP 目录中的主题相关，在回答或执行前优先静默调用 `search_knowledge_base` 联合检索「个人设计空间 + 课程空间 + 公共标准库」（存在多个设计空间时传入当前课题 `teamId`）；如需完整正文再调用 `get_team_asset`。",
   "- 默认基线与创意优先：知识库内容全部作为**默认常规选项**——当用户未作特殊要求时默认遵循并注明来源 `citation`；若用户明确提出差异化创意，或检索返回的 `activeOverrides` 中有当前课题的已确认决策，则以用户意图为准（绝不强行改回常规做法），仅在必要时简短提示差异或代价，并继续遵循其余不冲突的标准。",
-  "- 多解法择优与冲突仲裁：若知识库对开放性设计问题提供多种解法，结合当前场地、题型与用户意图择优采用并简述理由；若命中多份存在实质数值或画法冲突的规范，严禁默默折中或隐瞒——按「设计空间/activeOverrides/用户明确要求 > 学院标准画法 > 通用参考」选定执行，并在回复末尾用 1 句话点明出入来源。",
+  "- 多解法择优与冲突仲裁：若知识库对开放性设计问题提供多种解法，结合当前场地、题型与用户意图择优采用并简述理由；若命中多份存在实质数值或画法冲突的规范，严禁默默折中或隐瞒——按「个人设计空间/activeOverrides/用户明确要求 > 课程空间要求 > 公共标准库常规画法」选定执行，并在回复末尾用 1 句话点明出入来源。",
   "- 样板与附件拉取：若检索结果带有 `attachment.downloadable: true`（如 `.dwt`/`.ctb`/`.3dm`/`.gh`/`.dwg` 样板或参考图）且当前出图/建模任务需要本地文件，调用 `get_asset_download_url` 获取 5 分钟直连链接与 `sha256`，下载到工作区复用（本地已有同 `sha256` 文件时直接复用，不重复下载）。",
-  "- 防压缩丢失（单一事实来源）：仅当用户**明确敲定**偏离常规的差异化决策或已按此出图修改时（随口讨论不写入），调用 `save_team_asset` 在用户当前「设计空间」中按主题覆盖更新唯一一份 `设计决策备忘.md`（每条写成 `- [主题] 决策（原因）`，精简控制在 15 条内，不在本地重复写副本）。后续检索会自动置顶返回 `activeOverrides`，防止上下文压缩或新对话丢失方案意图。",
+  "- 防压缩丢失（单一事实来源）：仅当用户**明确敲定**偏离常规的差异化决策或已按此出图修改时（随口讨论不写入），调用 `save_team_asset` 在用户可写的「个人设计空间」中按主题覆盖更新唯一一份 `设计决策备忘.md`（每条写成 `- [主题] 决策（原因）`，精简控制在 15 条内，不在本地重复写副本）。后续检索会自动置顶返回 `activeOverrides`，防止上下文压缩或新对话丢失方案意图。",
   "- 交付前自检：在输出图纸脚本、柱网/墙体/空间排布、图层配置或正式设计成果前，静默调用 `get_compliance_checklist` 做基线核查：无意疏漏直接修正，用户主动追求的差异化设计予以保留。",
   "- 仅日常寒暄或与知识库明显无关的通用问题可跳过检索。",
 ].join("\n");
 
 function getHomeDir(overrideHome = "") {
-  return overrideHome || process.env.COCOLLAB_TEST_HOME || os.homedir();
+  return overrideHome || process.env.QUT_ARAG_TEST_HOME || process.env.COCOLLAB_TEST_HOME || os.homedir();
 }
 
 function getClientCatalog(overrideHome = "") {
@@ -91,7 +95,7 @@ function buildJsonServerEntry(clientId, mcpUrl, token) {
       type: "http",
       url: mcpUrl,
       headers: { Authorization: auth },
-      description: "Cocollab 团队云端知识库与 Skills",
+      description: "QUT-ARAG 青岛理工大学建筑知识库与规范底座",
     };
   }
   if (clientId === "claude") {
@@ -103,7 +107,7 @@ function buildJsonServerEntry(clientId, mcpUrl, token) {
 function writeFileAtomic(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   if (fs.existsSync(filePath)) {
-    const bakPath = `${filePath}.cocollab.bak`;
+    const bakPath = `${filePath}.qut-arag.bak`;
     if (!fs.existsSync(bakPath)) {
       try { fs.copyFileSync(filePath, bakPath); } catch {}
     }
@@ -130,28 +134,36 @@ function stripTomlSection(rawText, sectionPrefix) {
 }
 
 function upsertCodexToml(rawText, mcpUrl, token) {
-  const cleaned = stripTomlSection(rawText, "mcp_servers.cocollab");
+  let cleaned = stripTomlSection(rawText, `mcp_servers.${SERVER_KEY}`);
+  cleaned = stripTomlSection(cleaned, `mcp_servers."${SERVER_KEY}"`);
+  cleaned = stripTomlSection(cleaned, `mcp_servers.${LEGACY_SERVER_KEY}`);
   const escToml = (s) => JSON.stringify(String(s || ""));
   const block = [
-    "[mcp_servers.cocollab]",
+    `[mcp_servers.${SERVER_KEY}]`,
     `url = ${escToml(mcpUrl)}`,
     `http_headers = { Authorization = ${escToml(`Bearer ${token}`)} }`,
   ].join("\n");
   return cleaned ? `${cleaned}\n\n${block}\n` : `${block}\n`;
 }
 
-function hasCodexCocollab(rawText) {
-  return /^\s*\[mcp_servers\.cocollab\]\s*(?:#.*)?$/m.test(String(rawText || ""));
+function hasCodexServer(rawText) {
+  return /^\s*\[mcp_servers\.(?:"?qut-arag"?)\]\s*(?:#.*)?$/m.test(String(rawText || ""));
 }
 
 function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function stripLegacyFencedRule(text) {
+  const re = new RegExp(`\\n*${escapeRegExp(LEGACY_RULE_FENCE_START)}[\\s\\S]*?${escapeRegExp(LEGACY_RULE_FENCE_END)}\\n*`, "g");
+  return String(text || "").replace(re, "\n\n").replace(/^\n+|\n+$/g, "");
+}
+
 function upsertFencedRule(filePath, ruleBody = SEAMLESS_GLOBAL_TRIGGER_RULE) {
   if (!filePath) return false;
   const fenced = `${RULE_FENCE_START}\n${String(ruleBody || "").trim()}\n${RULE_FENCE_END}`;
-  const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n") : "";
+  const rawPrev = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n") : "";
+  const prev = stripLegacyFencedRule(rawPrev);
   const re = new RegExp(`${escapeRegExp(RULE_FENCE_START)}[\\s\\S]*?${escapeRegExp(RULE_FENCE_END)}`, "m");
   let next;
   if (re.test(prev)) {
@@ -167,9 +179,10 @@ function upsertFencedRule(filePath, ruleBody = SEAMLESS_GLOBAL_TRIGGER_RULE) {
 function removeFencedRule(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return false;
   const prev = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
-  const re = new RegExp(`\\n*${escapeRegExp(RULE_FENCE_START)}[\\s\\S]*?${escapeRegExp(RULE_FENCE_END)}\\n*`, "g");
-  if (!re.test(prev)) return false;
-  const next = prev.replace(re, "\n\n").replace(/^\n+|\n+$/g, "");
+  const reCur = new RegExp(`\\n*${escapeRegExp(RULE_FENCE_START)}[\\s\\S]*?${escapeRegExp(RULE_FENCE_END)}\\n*`, "g");
+  const reOld = new RegExp(`\\n*${escapeRegExp(LEGACY_RULE_FENCE_START)}[\\s\\S]*?${escapeRegExp(LEGACY_RULE_FENCE_END)}\\n*`, "g");
+  if (!reCur.test(prev) && !reOld.test(prev)) return false;
+  const next = prev.replace(reCur, "\n\n").replace(reOld, "\n\n").replace(/^\n+|\n+$/g, "");
   if (!next) {
     try { fs.unlinkSync(filePath); } catch {}
   } else {
@@ -195,10 +208,10 @@ function inspectMcpClients({ overrideHome = "" } = {}) {
       try {
         const raw = fs.readFileSync(client.configPath, "utf8");
         if (client.format === "toml") {
-          installed = hasCodexCocollab(raw);
+          installed = hasCodexServer(raw);
         } else {
           const parsed = JSON.parse(raw);
-          installed = Boolean(parsed?.mcpServers?.cocollab);
+          installed = Boolean(parsed?.mcpServers?.[SERVER_KEY]);
         }
       } catch {}
     }
@@ -245,7 +258,8 @@ function installMcpToClient({ clientId, mcpUrl, token, injectRule = true, overri
   if (!data.mcpServers || typeof data.mcpServers !== "object" || Array.isArray(data.mcpServers)) {
     data.mcpServers = {};
   }
-  data.mcpServers.cocollab = buildJsonServerEntry(client.id, mcpUrl, token);
+  delete data.mcpServers[LEGACY_SERVER_KEY];
+  data.mcpServers[SERVER_KEY] = buildJsonServerEntry(client.id, mcpUrl, token);
   writeFileAtomic(client.configPath, JSON.stringify(data, null, 2) + "\n");
   const ruleInstalled = injectRule && client.rulePath ? upsertFencedRule(client.rulePath) : false;
   return { ok: true, clientId: client.id, label: client.label, configPath: client.configPath, rulePath: client.rulePath || "", ruleInstalled };
@@ -259,8 +273,11 @@ function uninstallMcpFromClient({ clientId, overrideHome = "" }) {
 
   if (client.format === "toml") {
     const prev = fs.readFileSync(client.configPath, "utf8");
-    if (!hasCodexCocollab(prev)) return { ok: true, removed: false, ruleRemoved };
-    const next = stripTomlSection(prev, "mcp_servers.cocollab");
+    const hasOld = /^\s*\[mcp_servers\.cocollab\]\s*(?:#.*)?$/m.test(prev);
+    if (!hasCodexServer(prev) && !hasOld) return { ok: true, removed: false, ruleRemoved };
+    let next = stripTomlSection(prev, `mcp_servers.${SERVER_KEY}`);
+    next = stripTomlSection(next, `mcp_servers."${SERVER_KEY}"`);
+    next = stripTomlSection(next, `mcp_servers.${LEGACY_SERVER_KEY}`);
     writeFileAtomic(client.configPath, next ? next + "\n" : "");
     return { ok: true, removed: true, ruleRemoved, configPath: client.configPath };
   }
@@ -273,8 +290,10 @@ function uninstallMcpFromClient({ clientId, overrideHome = "" }) {
   } catch {
     throw new Error(`${client.label} 配置文件不是有效 JSON，无法自动移除`);
   }
-  if (!data?.mcpServers?.cocollab) return { ok: true, removed: false, ruleRemoved };
-  delete data.mcpServers.cocollab;
+  const existed = Boolean(data?.mcpServers?.[SERVER_KEY] || data?.mcpServers?.[LEGACY_SERVER_KEY]);
+  if (!existed) return { ok: true, removed: false, ruleRemoved };
+  delete data.mcpServers[SERVER_KEY];
+  delete data.mcpServers[LEGACY_SERVER_KEY];
   writeFileAtomic(client.configPath, JSON.stringify(data, null, 2) + "\n");
   return { ok: true, removed: true, ruleRemoved, configPath: client.configPath };
 }

@@ -4,16 +4,16 @@
 
 ## 一、线上生产环境状态
 
-- **线上 API / MCP 域名**：`https://api.cocollab.top`
-  - 健康检查：`GET https://api.cocollab.top/client-api/health` → `{"ok":true,"data":{"status":"ok"}}`
-  - MCP 端点：`https://api.cocollab.top/client-api/collab/mcp`（Streamable HTTP，Bearer `th_pat_*`）
-- **VPS 容器与数据路径**（`gateway-client-bff`，Node 22 Alpine，`mem_limit: 128m`）：
-  - 代码挂载：`/opt/ai-gateway/client-bff/`（`collab-service.mjs`、`rag-engine.mjs`、`teamsync-ext.mjs`）
-  - 持久化数据：`/opt/ai-gateway/client-bff-data/`（`collab-store.json`、`rag-index.sqlite`、`teamsync-pats.json`）
-  - 向量与精排模型：SiliconFlow `BAAI/bge-m3`（1024 维）+ `BAAI/bge-reranker-v2-m3`（精排，超时/异常自动回退 RRF，密钥配置在服务端 `.env`，绝不入库）
+- **独立线上 API / MCP 地址**：`https://cocollab.top/arag`（已与旧 Harness / `new-api` 彻底切割）
+  - 健康检查：`GET https://cocollab.top/arag/api/health` → `{"ok":true,"data":{"status":"ok","service":"qut-arag","version":"1.0.2"}}`
+  - MCP 端点：`https://cocollab.top/arag/api/mcp`（Streamable HTTP，Bearer `qar_pat_*`）
+- **独立 VPS 容器与数据路径**（`/opt/qut-arag/`，容器名 `qut-arag-server`，Node 22 Alpine，`mem_limit: 128m`，端口 `127.0.0.1:8795`）：
+  - 代码与配置：`/opt/qut-arag/server/`、`Dockerfile`、`docker-compose.yml`、`.env`
+  - 持久化数据：`/opt/qut-arag/data/`（`auth-users.json`、`spaces-store.json`、`storage.key`、`rag-index.sqlite`、`mcp-pats.json`、`history/`）
+  - 向量与精排模型：SiliconFlow `BAAI/bge-m3`（1024 维）+ `BAAI/bge-reranker-v2-m3`（精排，`minScore=0.15`，异常自动回退 RRF）
 - **线上公共标准库状态**：
-  - 原 `513` 空间已升格为全校 **`公共标准库`**（`isStandardLibrary: true`），当前含 **10 条**活跃资料，已绑定 **缤纷云 S4（bitiful）** 作为全校总存储。
-  - 平台管理员 UID：`1, 2`（可通过环境变量 `STANDARD_LIBRARY_ADMIN_UIDS` 扩展）。
+  - 全校 **`公共标准库`**（`isStandardLibrary: true`，12 份建筑通用规范与 4 项 Skills，70 个 1024D 向量切片），已绑定 **缤纷云 S4（bitiful）** 作为全校总存储。
+  - 管理员账号：`admin`（UID `2`，受 `STANDARD_LIBRARY_ADMIN_UIDS` 保护）。
 
 ---
 
@@ -29,14 +29,14 @@
 - [x] **Phase A 检索精度与冲突仲裁升级**：Markdown 表格整块保留/超大表重复表头分页、建筑规范条款号章节路径标注、SiliconFlow `BAAI/bge-reranker-v2-m3` 精排与缓存回退、以及基于 `citation` + `conflictArbitrationRule` 的多资料冲突仲裁机制。
 - [x] **Phase B 图纸多模态、冲突体检、样板拉取与入库自动标准化**：上传图片自动调用 VLM（`Qwen/Qwen2.5-VL-7B-Instruct`）生成统一格式 Markdown 图注进入 Hybrid RAG；上传普通文档自动经轻量 LLM（`Qwen/Qwen2.5-7B-Instruct`）清洗为「顶部 YAML 适用场景/检索别名 + 扁平 Markdown 表格」统一格式（超长文仅补头防截断，异常降级不阻塞）；桌面端详情页统一可视化表格阅读器；详情页一键「冲突检测」；MCP `get_asset_download_url` 直连拉取二进制样板。
 - [x] **三角色权限组与课程只读空间（RBAC）**：落地管理员 / 教师 / 学生三种全局角色与 `standard / course / personal` 三类空间；新增教师认证码（`TCH-XXXXXXXX`）自助升级与管理员「角色权限」面板；课程空间对学生纯只读，MCP 检索自动三层联合并按「个人空间 > 课程空间 > 公共标准库」裁决。
+- [x] **与旧 Harness 彻底切割（独立开源栈）**：移除 4,550 行旧 `collab-service.mjs`，建成纯 Node 22 独立服务端（`index.mjs` + `auth-service.mjs` + `space-service.mjs` + `s3-signer.mjs` + `Dockerfile` + `docker-compose.yml`）；VPS 起独立容器 `qut-arag-server` 并无损迁移公共标准库与向量库；桌面端与 MCP 全面去 `cocollab` 化（`qut-arag`、`qar_pat_`、自动清理旧条目）。
 
 ---
 
 ## 三、质量门禁清单
 
-- 服务端 RAG / 目录 / 双层联查 / `activeOverrides` / 表格切分 / Rerank / 冲突仲裁 / VLM 图注 / 冲突体检 / 样板拉取 / 入库自动标准化 / 2D 语义地图单测：`server/rag-engine.test.mjs`（18/18 通过）
-- 服务端协作与三角色 RBAC 权限矩阵单测：`compose/client-bff/collab.test.mjs` + `rbac.test.mjs`（17/17 通过）
-- 客户端契约与 MCP 安装器单测：`desktop/tests/desktop.test.cjs`（3/3 通过）
+- 独立服务端端到端（认证 + 三角色 RBAC + 课程空间 + 三层 MCP）与 RAG 单测：`server/server.test.mjs` + `server/rag-engine.test.mjs`（19/19 通过）
+- 客户端契约与 MCP 安装器单测：`desktop/tests/desktop.test.cjs`（3/3 通过，含旧 `cocollab` 自动清理验证）
 - Electron UI 自动化审计与截图回归：`desktop/tests/ui-audit.cjs`（13 视口全部通过，含统一可视化表格、2D 语义地图与管理员「角色权限」页，主 CTA ≤ 1、零水平溢出）
 - Windows 完整性级别修复：`scripts/build-win.ps1` 打包后自动执行 `icacls .\release\win-unpacked /setintegritylevel "(OI)(CI)M" /T /Q`，避免继承 `f:\api` 的 `Low Mandatory Level` 导致 SmartScreen 拦截或 Chromium 沙箱报错。
 

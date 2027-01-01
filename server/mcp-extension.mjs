@@ -17,12 +17,12 @@ const DEFAULT_NORMALIZE_MODEL = "Qwen/Qwen2.5-7B-Instruct";
 const NORMALIZE_FULL_MAX_CHARS = 8000;
 
 const MCP_BASE_INSTRUCTIONS = [
-  "You are connected to the user's Cocollab Dual-Layer Cloud Knowledge Base & Standards MCP (Public Standard Library + Design Spaces).",
+  "You are connected to the QUT-ARAG Cloud Knowledge Base & Standards MCP (Public Standard Library + Course Spaces + Personal Design Spaces).",
   "SEAMLESS TRIGGER RULE: Do NOT wait for the user to mention 'team', 'standard', or 'knowledge base'. Whenever the user's request involves professional standards, drawing/modeling conventions, structural/spatial layout, task briefs, workflows, templates, or touches ANY topic listed below, silently call `search_knowledge_base` FIRST before answering or acting (pass `teamId` when the user has multiple Design Spaces).",
   "DEFAULT BASELINE & CREATIVE OVERRIDE RULE: Treat all retrieved standards as the **default baseline** — follow them automatically whenever the user has not specified otherwise (and cite `citation`). If the user's explicit request or `activeOverrides` from their current Design Space intentionally diverges for differentiated design, RESPECT the user's intent: do NOT force it back to default; briefly note any trade-off in 1–2 lines and keep applying all other non-conflicting standards.",
-  "CONFLICT ARBITRATION & MULTI-OPTION RULE: If multiple design options/approaches exist for an open-ended design question, select the most suitable option for the user's site, program, and intent and briefly explain why. If retrieved hits contain genuinely conflicting specs or conventions, NEVER silently blend or hide conflicts: resolve by precedence (Current Design Space / `activeOverrides` / explicit user intent > school/studio convention > general reference; same-tier prefers better stage fit or newer `updatedDate`), execute the winning rule, and add a concise 1-line note citing both sources.",
+  "CONFLICT ARBITRATION & MULTI-OPTION RULE: If multiple design options/approaches exist for an open-ended design question, select the most suitable option for the user's site, program, and intent and briefly explain why. If retrieved hits contain genuinely conflicting specs or conventions, NEVER silently blend or hide conflicts: resolve by precedence (Personal Design Space / `activeOverrides` / explicit user intent > Course Space > Public Standard Library; same-tier prefers better stage fit or newer `updatedDate`), execute the winning rule, and add a concise 1-line note citing both sources.",
   "BINARY TEMPLATE PULL: When a retrieved hit includes `attachment.downloadable: true` (e.g. `.dwt`, `.ctb`, `.3dm`, `.gh`, `.dwg`, or reference diagrams) and the current drawing/modeling task needs that file locally, call `get_asset_download_url` to obtain a 5-minute direct download URL + `sha256`, download it into the local workspace (reusing an existing local copy if `sha256` matches), and build directly from that template.",
-  "ANTI-DRIFT DECISION PERSISTENCE: Only when the user EXPLICITLY confirms a differentiated design decision (or starts executing/drawing based on it — never for casual 'what-if' questions), upsert a single concise `设计决策备忘.md` (`kind: 'doc'`) in their writable Design Space via `save_team_asset`, replacing outdated entries by topic (e.g. `- [主题] 决策（原因）`, <= 15 items). Never write duplicate local decision files; `search_knowledge_base` and `get_compliance_checklist` deterministically return `activeOverrides` to survive context compaction and new sessions.",
+  "ANTI-DRIFT DECISION PERSISTENCE: Only when the user EXPLICITLY confirms a differentiated design decision (or starts executing/drawing based on it — never for casual 'what-if' questions), upsert a single concise `设计决策备忘.md` (`kind: 'doc'`) in their writable Personal Design Space via `save_team_asset`, replacing outdated entries by topic (e.g. `- [主题] 决策（原因）`, <= 15 items). Never write duplicate local decision files; `search_knowledge_base` and `get_compliance_checklist` deterministically return `activeOverrides` to survive context compaction and new sessions.",
   "PRE-DELIVERY SELF-CHECK: Before delivering drawing scripts, spatial/structural layouts, layer configurations, or formal design outputs, silently call `get_compliance_checklist` to fix unintended mistakes while preserving confirmed `activeOverrides`.",
   "Skip only trivial chitchat or generic questions clearly unrelated to the topics below.",
 ].join(" ");
@@ -191,7 +191,8 @@ function sendJson(res, status, payload) {
 
 export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, vlmConfig = null, normalizeConfig = null, fetchImpl = globalThis.fetch }) {
   fs.mkdirSync(dataDir, { recursive: true });
-  const patFile = path.join(dataDir, "teamsync-pats.json");
+  const patFile = path.join(dataDir, "mcp-pats.json");
+  const legacyPatFile = path.join(dataDir, "teamsync-pats.json");
   const ragEngine = createRagEngine({ dataDir, fetchImpl });
 
   function getNormalizeCfg() {
@@ -372,7 +373,8 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
 
   function loadPats() {
     try {
-      if (fs.existsSync(patFile)) return JSON.parse(fs.readFileSync(patFile, "utf8")) || {};
+      const src = fs.existsSync(patFile) ? patFile : fs.existsSync(legacyPatFile) ? legacyPatFile : "";
+      if (src) return JSON.parse(fs.readFileSync(src, "utf8")) || {};
     } catch {}
     return {};
   }
@@ -387,13 +389,13 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     const direct = collabService.resolveActor(req);
     if (direct) return direct;
     const auth = String(req.headers.authorization || "");
-    const m = auth.match(/^Bearer\s+(th_pat_\S+)$/i);
+    const m = auth.match(/^Bearer\s+((?:qar_pat_|th_pat_)\S+)$/i);
     let rawTok = m ? m[1] : "";
     if (!rawTok && req.url) {
       try {
         const u = new URL(req.url, "http://127.0.0.1");
         const q = u.searchParams.get("token") || "";
-        if (q.startsWith("th_pat_")) rawTok = q;
+        if (q.startsWith("qar_pat_") || q.startsWith("th_pat_")) rawTok = q;
       } catch {}
     }
     if (!rawTok) return null;
@@ -780,7 +782,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
         result: {
           protocolVersion: params?.protocolVersion || SUPPORTED_PROTOCOL,
           capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, prompts: { listChanged: false } },
-          serverInfo: { name: "cocollab-mcp", version: "1.4.0" },
+          serverInfo: { name: "qut-arag-mcp", version: "2.0.0" },
           instructions: buildDynamicMcpInstructions(actor),
         },
       };
@@ -830,10 +832,24 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
 
-  async function handleRequest(req, res, pathname) {
+  function normalizeExtPath(rawPath) {
+    let p = String(rawPath || "");
+    if (p === "/api/auth/tokens") return "/client-api/collab/pat";
+    if (p.startsWith("/api/auth/tokens/")) return "/client-api/collab/pat/" + p.slice("/api/auth/tokens/".length);
+    if (p === "/api/mcp") return "/client-api/collab/mcp";
+    if (p === "/api/parse-doc") return "/client-api/collab/parse-doc";
+    if (p === "/api/describe-image") return "/client-api/collab/describe-image";
+    if (p.startsWith("/api/spaces/")) return "/client-api/collab/teams/" + p.slice("/api/spaces/".length);
+    if (p.startsWith("/api/teams/")) return "/client-api/collab/teams/" + p.slice("/api/teams/".length);
+    if (p.startsWith("/api/collab/")) return "/client-api/collab/" + p.slice("/api/collab/".length);
+    return p;
+  }
+
+  async function handleRequest(req, res, rawPathname) {
+    const pathname = normalizeExtPath(rawPathname);
     const method = (req.method || "GET").toUpperCase();
 
-    // 1. PAT token management (/client-api/collab/pat)
+    // 1. PAT token management (/api/auth/tokens or /client-api/collab/pat)
     if (pathname === "/client-api/collab/pat") {
       const actor = collabService.resolveActor(req);
       if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
@@ -849,12 +865,12 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
         const body = await readJsonBody(req).catch(() => ({}));
         const activeCount = Object.values(pats).filter((p) => String(p.uid) === String(actor.uid) && !p.revoked).length;
         if (activeCount >= 20) { sendJson(res, 400, { ok: false, error: { code: "PAT_LIMIT", message: "活跃令牌已达上限（20个）" } }); return true; }
-        const raw = `th_pat_${crypto.randomBytes(24).toString("base64url")}`;
+        const raw = `qar_pat_${crypto.randomBytes(24).toString("base64url")}`;
         const id = `pat_${crypto.randomBytes(6).toString("hex")}`;
         const name = String(body.name || "MCP 令牌").trim().slice(0, 48) || "MCP 令牌";
-        pats[sha256(raw)] = { id, uid: String(actor.uid), displayName: actor.displayName, name, prefix: raw.slice(0, 14) + "…", createdAt: Date.now(), lastUsedAt: 0, revoked: false };
+        pats[sha256(raw)] = { id, uid: String(actor.uid), displayName: actor.displayName, name, prefix: raw.slice(0, 15) + "…", createdAt: Date.now(), lastUsedAt: 0, revoked: false };
         savePats();
-        sendJson(res, 200, { ok: true, data: { id, token: raw, name, prefix: raw.slice(0, 14) + "…" } });
+        sendJson(res, 200, { ok: true, data: { id, token: raw, name, prefix: raw.slice(0, 15) + "…" } });
         return true;
       }
     }
@@ -1150,3 +1166,5 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
 
   return { handleRequest, ragEngine };
 }
+
+export const createMcpExtension = createTeamSyncExtension;

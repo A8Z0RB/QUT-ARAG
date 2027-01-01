@@ -6,9 +6,10 @@ contextBridge.exposeInMainWorld("teamDock", {
   setActiveTeam: (teamId) => ipcRenderer.invoke("app:set-active-team", teamId),
   dockControl: (action, arg) => ipcRenderer.invoke("dock:control", action, arg),
 
-  sendCode: (email) => ipcRenderer.invoke("auth:send-code", email),
+  authConfig: () => ipcRenderer.invoke("auth:config"),
   register: (payload) => ipcRenderer.invoke("auth:register", payload),
   login: (payload) => ipcRenderer.invoke("auth:login", payload),
+  changePassword: (payload) => ipcRenderer.invoke("auth:change-password", payload),
   logout: () => ipcRenderer.invoke("auth:logout"),
   me: () => ipcRenderer.invoke("auth:me"),
   listTokens: () => ipcRenderer.invoke("auth:tokens-list"),

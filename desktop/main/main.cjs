@@ -3,7 +3,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { DEFAULT_SERVER_URL, isStandaloneServerUrl, createCollabApiClient } = require("./collab-api.cjs");
+const { DEFAULT_SERVER_URL, normalizeCollabPath, createCollabApiClient } = require("./collab-api.cjs");
 const mcpInstaller = require("./mcp-installer.cjs");
 
 const ICON_PATH = path.join(__dirname, "..", "assets", "icon.png");
@@ -23,13 +23,12 @@ let isQuitting = false;
 let pollTimer = null;
 
 function getStatePath() {
-  return path.join(app.getPath("userData"), "cocollab-sidebar-state.json");
+  return path.join(app.getPath("userData"), "qut-arag-state.json");
 }
 
 function loadAppState() {
   const fallback = {
     serverUrl: DEFAULT_SERVER_URL,
-    authMode: "cocollab",
     token: "",
     user: null,
     activeTeamId: "",
@@ -48,7 +47,6 @@ function loadAppState() {
       return {
         ...fallback,
         serverUrl: allowCustom && parsed.serverUrl ? parsed.serverUrl : DEFAULT_SERVER_URL,
-        authMode: allowCustom && parsed.authMode ? parsed.authMode : "cocollab",
         token: parsed.token || "",
         user: parsed.user || null,
         activeTeamId: parsed.activeTeamId || "",
@@ -70,7 +68,6 @@ function saveAppState() {
     const tmp = `${p}.tmp.${process.pid}`;
     const toSave = {
       serverUrl: appState.serverUrl,
-      authMode: appState.authMode,
       token: appState.token,
       user: appState.user,
       activeTeamId: appState.activeTeamId,
@@ -83,15 +80,13 @@ function saveAppState() {
 }
 
 function isStandaloneServer() {
-  return isStandaloneServerUrl(appState.serverUrl, appState.authMode);
+  return true;
 }
 
 const collabApi = createCollabApiClient({
   getConfig: () => ({
     serverUrl: appState?.serverUrl || DEFAULT_SERVER_URL,
-    authMode: appState?.authMode || "cocollab",
     token: appState?.token || "",
-    displayName: appState?.user?.displayName || "",
   }),
 });
 
@@ -106,12 +101,12 @@ function sanitizeSkillSlug(raw) {
 
 function ensureSkillFrontmatter({ slug, title, description, content, version = 0 }) {
   const body = String(content || "").replace(/\r\n/g, "\n").trim();
-  const verLine = version > 0 ? `cocollab_version: ${Number(version)}` : "";
+  const verLine = version > 0 ? `qut_arag_version: ${Number(version)}` : "";
   if (/^---\n[\s\S]*?\n---/.test(body)) {
     if (!verLine) return body + "\n";
     return (
       body.replace(/^---\n([\s\S]*?)\n---/, (_m, inner) => {
-        const cleaned = inner.replace(/^cocollab_version:.*\n?/gm, "").trimEnd();
+        const cleaned = inner.replace(/^(?:qut_arag_version|cocollab_version):.*\n?/gm, "").trimEnd();
         return `---\n${cleaned}\n${verLine}\n---`;
       }) + "\n"
     );
@@ -130,7 +125,7 @@ function parseSkillMarkdown(raw, fallbackSlug = "skill") {
   if (fm) {
     const nm = fm[1].match(/^name:\s*(.+)$/m);
     const dm = fm[1].match(/^description:\s*(.+)$/m);
-    const vm = fm[1].match(/^cocollab_version:\s*(\d+)/m);
+    const vm = fm[1].match(/^(?:qut_arag_version|cocollab_version):\s*(\d+)/m);
     if (nm) name = nm[1].trim().replace(/^["']|["']$/g, "");
     if (dm) description = dm[1].trim().replace(/^["']|["']$/g, "");
     if (vm) version = Number.parseInt(vm[1], 10) || 0;
@@ -141,7 +136,7 @@ function parseSkillMarkdown(raw, fallbackSlug = "skill") {
 }
 
 function resolveGlobalSkillDir(targetId) {
-  const home = process.env.COCOLLAB_TEST_HOME || os.homedir();
+  const home = process.env.QUT_ARAG_TEST_HOME || process.env.COCOLLAB_TEST_HOME || os.homedir();
   if (targetId === "workbuddy") {
     const wb = path.join(home, ".workbuddy", "skills");
     if (fs.existsSync(path.join(home, ".workbuddy"))) return wb;
@@ -263,12 +258,6 @@ function setupTray() {
       else mainWin.hide();
     });
   } catch {}
-}
-
-function normalizeCollabPath(p) {
-  return isStandaloneServer()
-    ? p.replace(/^\/client-api\/collab/, "/api/collab")
-    : p.replace(/^\/api\/collab/, "/client-api/collab");
 }
 
 function apiRequest(apiPath, opts = {}) {
@@ -470,65 +459,38 @@ function registerIpc() {
     return { ok: true };
   });
 
-  // ---- Unified Auth (Shared Cocollab Account) ----
-  ipcMain.handle("auth:send-code", async (_ev, email) => {
-    return apiRequest("/client-api/auth/send-code", { method: "POST", body: { email } });
+  // ---- Standalone QUT-ARAG Auth ----
+  ipcMain.handle("auth:config", async () => {
+    try {
+      return await apiRequest("/api/auth/config");
+    } catch {
+      return { requireRegisterCode: false, hasAccounts: true };
+    }
   });
 
   ipcMain.handle("auth:login", async (_ev, payload) => {
-    if (isStandaloneServer()) {
-      const data = await apiRequest("/api/auth/login", { method: "POST", body: payload });
-      appState.token = data.token;
-      appState.user = data.user;
-      saveAppState();
-      return data.user;
-    }
-    const data = await apiRequest("/client-api/auth/login", {
-      method: "POST",
-      body: { username: payload.username, password: payload.password, stateless: true },
-    });
-    const collabKey = data?.groupKeys?.["free-auto"] || data?.apiKey || "";
-    if (!collabKey) throw new Error("登录成功但未获取到协作令牌，请联系管理员");
-    appState.token = collabKey;
-    appState.user = {
-      uid: String(data.user?.id || ""),
-      username: data.user?.username || payload.username,
-      displayName: data.user?.displayName || data.user?.username || payload.username,
-    };
+    const data = await apiRequest("/api/auth/login", { method: "POST", body: payload });
+    appState.token = data.token;
+    appState.user = data.user;
     saveAppState();
-    return appState.user;
+    return data.user;
   });
 
   ipcMain.handle("auth:register", async (_ev, payload) => {
-    if (isStandaloneServer()) {
-      const data = await apiRequest("/api/auth/register", { method: "POST", body: payload });
-      appState.token = data.token;
-      appState.user = data.user;
-      saveAppState();
-      return data.user;
-    }
-    await apiRequest("/client-api/auth/register", {
-      method: "POST",
-      body: {
-        username: payload.username,
-        password: payload.password,
-        email: payload.email,
-        code: payload.code,
-      },
-    });
-    const loginData = await apiRequest("/client-api/auth/login", {
-      method: "POST",
-      body: { username: payload.username, password: payload.password, stateless: true },
-    });
-    const collabKey = loginData?.groupKeys?.["free-auto"] || loginData?.apiKey || "";
-    appState.token = collabKey;
-    appState.user = {
-      uid: String(loginData.user?.id || ""),
-      username: loginData.user?.username || payload.username,
-      displayName: loginData.user?.displayName || loginData.user?.username || payload.username,
-    };
+    const data = await apiRequest("/api/auth/register", { method: "POST", body: payload });
+    appState.token = data.token;
+    appState.user = data.user;
     saveAppState();
-    return appState.user;
+    return data.user;
+  });
+
+  ipcMain.handle("auth:change-password", async (_ev, payload) => {
+    const data = await apiRequest("/api/auth/change-password", { method: "POST", body: payload });
+    if (data?.token) {
+      appState.token = data.token;
+      saveAppState();
+    }
+    return { ok: true };
   });
 
   ipcMain.handle("auth:logout", () => {
@@ -542,7 +504,7 @@ function registerIpc() {
   ipcMain.handle("auth:me", async () => {
     if (!appState.token) return null;
     try {
-      const data = await apiRequest(normalizeCollabPath("/client-api/collab/me"));
+      const data = await apiRequest("/api/me");
       if (data?.user?.displayName) {
         appState.user = { ...(appState.user || {}), displayName: data.user.displayName, uid: data.user.uid };
       }
@@ -558,12 +520,12 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle("auth:tokens-list", () => apiRequest(isStandaloneServer() ? "/api/auth/tokens" : "/client-api/collab/pat"));
+  ipcMain.handle("auth:tokens-list", () => apiRequest("/api/auth/tokens"));
   ipcMain.handle("auth:tokens-create", (_ev, name) =>
-    apiRequest(isStandaloneServer() ? "/api/auth/tokens" : "/client-api/collab/pat", { method: "POST", body: { name } })
+    apiRequest("/api/auth/tokens", { method: "POST", body: { name } })
   );
   ipcMain.handle("auth:tokens-revoke", (_ev, id) =>
-    apiRequest(isStandaloneServer() ? `/api/auth/tokens/${encodeURIComponent(id)}` : `/client-api/collab/pat/${encodeURIComponent(id)}`, { method: "DELETE" })
+    apiRequest(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: "DELETE" })
   );
 
   // ---- One-Click MCP Config Import / Uninstall for Local AI Clients ----
@@ -575,8 +537,7 @@ function registerIpc() {
     let rawToken = String(token || "").trim();
     let createdNewToken = false;
     if (!rawToken) {
-      const patPath = isStandaloneServer() ? "/api/auth/tokens" : "/client-api/collab/pat";
-      const created = await apiRequest(patPath, {
+      const created = await apiRequest("/api/auth/tokens", {
         method: "POST",
         body: { name: `${clientId}-MCP-${new Date().toISOString().slice(5, 10)}` },
       });
@@ -671,8 +632,7 @@ function registerIpc() {
       }
     } else if (ext === ".docx" || ext === ".pdf") {
       try {
-        const parsePath = isStandaloneServer() ? "/api/parse-doc" : "/client-api/collab/parse-doc";
-        const parsed = await apiRequest(parsePath, {
+        const parsed = await apiRequest("/api/parse-doc", {
           method: "POST",
           rawBody: buf,
           headers: { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(fileName) },
@@ -684,8 +644,7 @@ function registerIpc() {
       }
     } else if ((ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") && sizeBytes <= 4.5 * 1024 * 1024) {
       try {
-        const vlmPath = isStandaloneServer() ? "/api/describe-image" : "/client-api/collab/describe-image";
-        const described = await apiRequest(vlmPath, {
+        const described = await apiRequest("/api/describe-image", {
           method: "POST",
           rawBody: buf,
           headers: { "Content-Type": mimeType || "image/png", "X-File-Name": encodeURIComponent(fileName) },

@@ -1,0 +1,211 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createQutAragServer } from "./index.mjs";
+
+async function startTestServer(opts = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "qut-arag-srv-"));
+  const app = createQutAragServer({
+    dataDir,
+    bootstrapAdminUids: "",
+    normalizeConfig: { enabled: false },
+    ...opts,
+  });
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function req(method, apiPath, { token = "", body } = {}) {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const resp = await fetch(`${baseUrl}${apiPath}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const json = await resp.json();
+    return { status: resp.status, json };
+  }
+
+  function cleanup() {
+    app.close();
+    try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch {}
+  }
+
+  return { baseUrl, app, req, cleanup };
+}
+
+test("QUT-ARAG standalone server: auth, 3-role RBAC, course spaces, and 3-tier MCP end-to-end", async () => {
+  const srv = await startTestServer({ registerCode: "QUT2026" });
+  try {
+    const health = await srv.req("GET", "/api/health");
+    assert.equal(health.status, 200);
+    assert.equal(health.json.data.service, "qut-arag");
+
+    const cfg = await srv.req("GET", "/api/auth/config");
+    assert.equal(cfg.json.data.requireRegisterCode, true);
+
+    // 1. First user registers without needing register code -> becomes bootstrap admin + auto Public Standard Library
+    const regAdmin = await srv.req("POST", "/api/auth/register", {
+      body: { username: "admin_qut", displayName: "学院管理员", password: "password123" },
+    });
+    assert.equal(regAdmin.status, 200);
+    const adminToken = regAdmin.json.data.token;
+    assert.equal(regAdmin.json.data.user.globalRole, "admin");
+
+    const meAdmin = await srv.req("GET", "/api/me", { token: adminToken });
+    assert.equal(meAdmin.status, 200);
+    assert.equal(meAdmin.json.data.teams.length, 1);
+    const stdSpace = meAdmin.json.data.teams[0];
+    assert.equal(stdSpace.isStandardLibrary, true);
+    assert.equal(stdSpace.canWrite, true);
+
+    // Admin adds standard rule
+    const addStd = await srv.req("POST", `/api/spaces/${stdSpace.id}/simple-assets`, {
+      token: adminToken,
+      body: { kind: "rule", title: "CAD三档线宽基线", content: "承重墙粗线宽 0.35mm，门窗中线宽 0.18mm。" },
+    });
+    assert.equal(addStd.status, 200);
+
+    // 2. Subsequent registration enforces CAMPUS_REGISTER_CODE
+    const badReg = await srv.req("POST", "/api/auth/register", {
+      body: { username: "20230001", displayName: "王同学", password: "password123", registerCode: "WRONG" },
+    });
+    assert.equal(badReg.status, 403);
+
+    const regStu = await srv.req("POST", "/api/auth/register", {
+      body: { username: "20230001", displayName: "王同学", password: "password123", registerCode: "QUT2026" },
+    });
+    assert.equal(regStu.status, 200);
+    const stuToken = regStu.json.data.token;
+    assert.equal(regStu.json.data.user.globalRole, "student");
+
+    // Student cannot create course space or write to Public Standard Library
+    const stuCourse = await srv.req("POST", "/api/spaces", {
+      token: stuToken,
+      body: { name: "非法课程", studioKind: "course" },
+    });
+    assert.equal(stuCourse.status, 403);
+
+    const stuWriteStd = await srv.req("POST", `/api/spaces/${stdSpace.id}/simple-assets`, {
+      token: stuToken,
+      body: { kind: "doc", title: "越权修改", content: "不允许" },
+    });
+    assert.equal(stuWriteStd.status, 400);
+    assert.match(stuWriteStd.json.error.message, /仅管理员可编辑/);
+
+    // 3. Admin creates teacher invite code; Teacher registers & redeems
+    const inv = await srv.req("POST", "/api/admin/role-invites", {
+      token: adminToken,
+      body: { label: "大三导师", maxUses: 10, expiresInDays: 30 },
+    });
+    assert.equal(inv.status, 200);
+    const tCode = inv.json.data.invite.code;
+    assert.match(tCode, /^TCH-/);
+
+    const regTeacher = await srv.req("POST", "/api/auth/register", {
+      body: { username: "prof_li", displayName: "李老师", password: "password123", registerCode: "QUT2026" },
+    });
+    const teacherToken = regTeacher.json.data.token;
+    const redeem = await srv.req("POST", "/api/roles/redeem-code", {
+      token: teacherToken,
+      body: { code: tCode },
+    });
+    assert.equal(redeem.status, 200);
+    assert.equal(redeem.json.data.user.globalRole, "teacher");
+
+    // Teacher creates Course Space & uploads course rule
+    const courseRes = await srv.req("POST", "/api/spaces", {
+      token: teacherToken,
+      body: { name: "2026春·历史街区更新课程", studioKind: "course" },
+    });
+    assert.equal(courseRes.status, 200);
+    const courseId = courseRes.json.data.team.id;
+    const courseInvite = courseRes.json.data.team.inviteCode;
+
+    const addCourseDoc = await srv.req("POST", `/api/spaces/${courseId}/simple-assets`, {
+      token: teacherToken,
+      body: { kind: "rule", title: "课程立面线宽补充", content: "本课程历史街区立面墙体主轮廓线宽调整为 0.40mm。" },
+    });
+    assert.equal(addCourseDoc.status, 200);
+
+    // Student joins Course Space (read-only) & creates Personal Space
+    const joinCourse = await srv.req("POST", "/api/spaces/join-by-code", {
+      token: stuToken,
+      body: { inviteCode: courseInvite },
+    });
+    assert.equal(joinCourse.status, 200);
+    assert.equal(joinCourse.json.data.team.canWrite, false);
+
+    const personalRes = await srv.req("POST", "/api/spaces", {
+      token: stuToken,
+      body: { name: "王同学·个人空间", studioKind: "personal" },
+    });
+    const personalId = personalRes.json.data.team.id;
+
+    await srv.req("POST", `/api/spaces/${personalId}/simple-assets`, {
+      token: stuToken,
+      body: { kind: "doc", title: "设计决策备忘.md", content: "- [线宽] 局部钢结构连廊采用 0.25mm 表达（导师确认）" },
+    });
+
+    // 4. Student mints qar_pat_* and calls /api/mcp
+    const patRes = await srv.req("POST", "/api/auth/tokens", {
+      token: stuToken,
+      body: { name: "Codex-MCP" },
+    });
+    assert.equal(patRes.status, 200);
+    const pat = patRes.json.data.token;
+    assert.match(pat, /^qar_pat_/);
+
+    // MCP save_team_asset to Course Space is blocked for student
+    const mcpWriteCourse = await srv.req("POST", "/api/mcp", {
+      token: pat,
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "save_team_asset",
+          arguments: { teamId: courseId, kind: "doc", title: "AI越权写入", content: "测试拦截" },
+        },
+      },
+    });
+    assert.equal(mcpWriteCourse.json.result.isError, true);
+    assert.match(mcpWriteCourse.json.result.content[0].text, /课程空间为只读模式/);
+
+    // MCP search_knowledge_base from Personal Space merges Standard + Course + activeOverrides
+    const mcpSearch = await srv.req("POST", "/api/mcp", {
+      token: pat,
+      body: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "search_knowledge_base",
+          arguments: { teamId: personalId, query: "墙体 线宽 0.35mm 0.40mm" },
+        },
+      },
+    });
+    const payload = JSON.parse(mcpSearch.json.result.content[0].text);
+    const layers = new Set(payload.hits.map((h) => h.sourceLayer));
+    assert.ok(layers.has("standard_library"));
+    assert.ok(layers.has("course_space"));
+    assert.equal(payload.activeOverrides.length, 1);
+
+    // 5. Password change invalidates old session token
+    const chg = await srv.req("POST", "/api/auth/change-password", {
+      token: stuToken,
+      body: { oldPassword: "password123", newPassword: "newpassword456" },
+    });
+    assert.equal(chg.status, 200);
+    const oldCheck = await srv.req("GET", "/api/me", { token: stuToken });
+    assert.equal(oldCheck.status, 401);
+    const newCheck = await srv.req("GET", "/api/me", { token: chg.json.data.token });
+    assert.equal(newCheck.status, 200);
+  } finally {
+    srv.cleanup();
+  }
+});
