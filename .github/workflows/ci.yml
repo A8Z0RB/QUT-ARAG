@@ -28,14 +28,20 @@ jobs:
 
       - name: Syntax check
         run: |
+          node --check server/index.mjs
+          node --check server/auth-service.mjs
+          node --check server/space-service.mjs
+          node --check server/s3-signer.mjs
           node --check server/rag-engine.mjs
           node --check server/mcp-extension.mjs
-          node --check server/collab-service.mjs
           node --check desktop/main/main.cjs
+          node --check desktop/main/collab-api.cjs
+          node --check desktop/main/preload.cjs
+          node --check desktop/main/mcp-installer.cjs
           node --check desktop/renderer/dock.js
 
-      - name: Run server RAG & MCP unit tests
-        run: node --test server/rag-engine.test.mjs
+      - name: Run standalone server, RAG & MCP unit tests
+        run: node --test server/server.test.mjs server/rag-engine.test.mjs
 
       - name: Run desktop contract & MCP installer tests
         run: node --test desktop/tests/desktop.test.cjs
@@ -46,6 +52,7 @@ jobs:
             const fs = require("node:fs");
             const path = require("node:path");
             const patterns = [
+              /qar_pat_[A-Za-z0-9_-]{20,}/,
               /th_pat_[A-Za-z0-9_-]{20,}/,
               /sk-[A-Za-z0-9]{24,}/,
               /pk-[A-Za-z0-9]{24,}/
