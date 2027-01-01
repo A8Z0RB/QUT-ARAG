@@ -114,7 +114,25 @@ function startMockServer() {
         slug: "api-architecture-spec",
         title: "系统架构与接口规范手册",
         description: "包含完整 PDF 原件与云端检索正文",
-        content: "# 系统架构规范\n\n所有团队原件存储在团队自有对象存储桶，纯文本由服务端建立 BM25 切片索引。",
+        content: [
+          "---",
+          "适用场景: 方案平面图绘制与图层核查",
+          "检索别名: 图层名 / 线宽 / 墙线 / 柱网图层",
+          "---",
+          "",
+          "# 制图图层与线宽基线",
+          "",
+          "所有 CAD 方案出图默认遵循以下统一图层与打印线宽表：",
+          "",
+          "| 图层名 | 用途 | 颜色号 | 打印线宽 | 说明 |",
+          "| --- | --- | --- | --- | --- |",
+          "| `A-WALL` | 承重墙与外墙剖切 | 7（白） | 0.35mm | 墙体须闭合，门窗洞口断开 |",
+          "| `S-COL` | 结构柱与框架柱网 | 1（红） | 0.35mm | 常规柱距默认 `7.2m–8.4m` |",
+          "| `A-DOOR` | 门窗与开启线 | 3（绿） | 0.18mm | 疏散门按疏散方向开启 |",
+          "| `A-FURN` | 家具与洁具配景 | 8（灰） | 0.13mm | 仅作空间尺度表达，不压主线 |",
+          "",
+          "> 注：若设计空间中 `设计决策备忘.md` 另有约定，优先执行课题约定。",
+        ].join("\n"),
         fileMeta: {
           fileName: "系统架构与接口规范手册.pdf",
           sizeBytes: 2457600,
@@ -299,7 +317,8 @@ async function auditViewport(win, label) {
 }
 
 async function snap(win, name) {
-  await delay(300);
+  await win.webContents.executeJavaScript(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  await delay(350);
   for (let i = 0; i < 3; i++) {
     try {
       const img = await win.webContents.capturePage();
@@ -409,7 +428,15 @@ async function snap(win, name) {
   await win.webContents.executeJavaScript(`document.querySelector('[data-open-folder="研发规范/接口文档"]').click();`);
   await delay(250);
   await win.webContents.executeJavaScript(`document.querySelector('[data-open-asset="a2"]').click();`);
-  await delay(350);
+  await delay(400);
+  const mdCheck = await win.webContents.executeJavaScript(`({
+    hasMetaBar: Boolean(document.querySelector('.md-meta-bar')),
+    tableRows: document.querySelectorAll('.md-table tbody tr').length,
+    hasSourceBtn: Boolean(document.getElementById('btnToggleDetailSource'))
+  })`);
+  assert.equal(mdCheck.hasMetaBar, true, "09-asset-detail: expected unified frontmatter metadata bar");
+  assert.equal(mdCheck.tableRows, 4, "09-asset-detail: expected 4 rendered Markdown table rows");
+  assert.equal(mdCheck.hasSourceBtn, true, "09-asset-detail: expected source/preview toggle button");
   await auditViewport(win, "09-asset-detail");
   await snap(win, "09-asset-detail.png");
 

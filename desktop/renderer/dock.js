@@ -53,6 +53,7 @@
     selectedAssetIds: [],
     ragScopeCurrentFolder: false,
     activeAssetId: "",
+    detailSourceMode: false,
     patTokens: [],
     mcpClients: [],
     latestGeneratedToken: "",
@@ -67,6 +68,167 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  // Lightweight, XSS-safe unified Markdown renderer for Knowledge Base inspection
+  function renderInlineMd(raw) {
+    let s = esc(raw);
+    const codeTokens = [];
+    s = s.replace(/`([^`\n]+)`/g, (_m, code) => {
+      const idx = codeTokens.push(`<code class="md-code">${code}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s.,;:!?。，；：！？)）]|$)/g, "$1<em>$2</em>");
+    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeTokens[Number(i)] || "");
+    return s;
+  }
+
+  function isMdTableSep(line) {
+    const s = String(line || "").trim();
+    if (!s.includes("|")) return false;
+    const cells = s.replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+    return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+  }
+
+  function splitMdTableRow(line) {
+    return String(line || "")
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim());
+  }
+
+  function renderMarkdownDoc(rawText) {
+    const src = String(rawText || "").replace(/\r\n/g, "\n").trim();
+    if (!src) return `<p class="md-p muted">（无正文摘要，可下载上方存储原件查看）</p>`;
+
+    const out = [];
+    let body = src;
+
+    // 1. Optional YAML frontmatter -> unified compact metadata strip
+    const fmMatch = body.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+    if (fmMatch) {
+      const pairs = [];
+      for (const line of fmMatch[1].split("\n")) {
+        const kv = line.match(/^\s*([^:#][^:]*?)\s*:\s*(.+?)\s*$/);
+        if (kv) pairs.push({ k: kv[1].trim(), v: kv[2].replace(/^['"]|['"]$/g, "").trim() });
+      }
+      if (pairs.length) {
+        out.push(
+          `<div class="md-meta-bar">${pairs
+            .map((p) => `<div class="md-meta-item"><span class="md-meta-key">${esc(p.k)}</span><span class="md-meta-val">${renderInlineMd(p.v)}</span></div>`)
+            .join("")}</div>`
+        );
+      }
+      body = body.slice(fmMatch[0].length).trim();
+    }
+
+    const lines = body.split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) { i++; continue; }
+
+      // Fenced code block
+      if (/^```/.test(trimmed)) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i].trim())) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        out.push(`<pre class="md-pre"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+        continue;
+      }
+
+      // Markdown table
+      if (i + 1 < lines.length && trimmed.includes("|") && isMdTableSep(lines[i + 1])) {
+        const headers = splitMdTableRow(line);
+        const rows = [];
+        i += 2;
+        while (i < lines.length && lines[i].trim().includes("|") && !/^```/.test(lines[i].trim())) {
+          rows.push(splitMdTableRow(lines[i]));
+          i++;
+        }
+        const colCount = Math.max(headers.length, ...rows.map((r) => r.length));
+        const ths = Array.from({ length: colCount }, (_, c) => `<th>${renderInlineMd(headers[c] || "")}</th>`).join("");
+        const trs = rows
+          .map((r) => `<tr>${Array.from({ length: colCount }, (_, c) => `<td>${renderInlineMd(r[c] || "")}</td>`).join("")}</tr>`)
+          .join("");
+        out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^([-*_]){3,}$/.test(trimmed)) {
+        out.push(`<hr class="md-hr" />`);
+        i++;
+        continue;
+      }
+
+      // Headings
+      const hm = trimmed.match(/^(#{1,4})\s+(.+?)\s*#*$/);
+      if (hm) {
+        const lvl = Math.min(4, hm[1].length);
+        out.push(`<h${lvl + 1} class="md-h md-h${lvl}">${renderInlineMd(hm[2])}</h${lvl + 1}>`);
+        i++;
+        continue;
+      }
+
+      // Blockquote
+      if (/^>\s?/.test(trimmed)) {
+        const qLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i++;
+        }
+        out.push(`<blockquote class="md-quote">${qLines.map((l) => renderInlineMd(l)).join("<br />")}</blockquote>`);
+        continue;
+      }
+
+      // Unordered list
+      if (/^[-*+]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+          items.push(`<li>${renderInlineMd(lines[i].trim().replace(/^[-*+]\s+/, ""))}</li>`);
+          i++;
+        }
+        out.push(`<ul class="md-list">${items.join("")}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\d+[.)]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+          items.push(`<li>${renderInlineMd(lines[i].trim().replace(/^\d+[.)]\s+/, ""))}</li>`);
+          i++;
+        }
+        out.push(`<ol class="md-list">${items.join("")}</ol>`);
+        continue;
+      }
+
+      // Paragraph (stops on blank line or next block construct)
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^(#{1,4}\s+|```|>\s?|[-*+]\s+|\d+[.)]\s+|([-*_]){3,}$)/.test(lines[i].trim()) &&
+        !(i + 1 < lines.length && lines[i].trim().includes("|") && isMdTableSep(lines[i + 1]))
+      ) {
+        pLines.push(lines[i].trim());
+        i++;
+      }
+      if (pLines.length) {
+        out.push(`<p class="md-p">${pLines.map((l) => renderInlineMd(l)).join("<br />")}</p>`);
+      }
+    }
+
+    return out.join("");
   }
 
   function fmtDate(ts) {
@@ -1116,7 +1278,10 @@
         <h1>${esc(splitAssetTitleAndExt(asset).base)}${splitAssetTitleAndExt(asset).ext ? `<span class="file-ext" style="font-size:14px;margin-left:6px;">${esc(splitAssetTitleAndExt(asset).ext)}</span>` : ""}</h1>
         <div class="row-flex" style="margin-bottom:8px;">
           <span class="micro tabular">${!isSkill ? `${esc(asset.folder || "根目录")} · ` : "Skill · "}v${asset.version || 1}${chunkCount ? ` · ${chunkCount} 片段已索引` : ""}${asset.isChecklist ? " · 交付前必检清单" : ""} · 更新于 ${fmtDate(asset.updatedAt)}</span>
-          ${asset.authorName ? `<span class="micro">${esc(asset.authorName)}</span>` : ""}
+          <div style="display:flex;align-items:center;gap:8px;">
+            ${asset.authorName ? `<span class="micro">${esc(asset.authorName)}</span>` : ""}
+            <button type="button" id="btnToggleDetailSource" class="btn ghost sm" style="height:22px;padding:0 8px;font-size:11px;">${state.detailSourceMode ? "预览" : "源码"}</button>
+          </div>
         </div>
         ${asset.description ? `<div class="muted" style="margin-bottom:12px;">${esc(asset.description)}</div>` : ""}
         ${
@@ -1136,11 +1301,19 @@
             : ""
         }
         <div id="detailConflictBox" style="display:none;margin-bottom:12px;"></div>
-        <div class="code-box">${esc(asset.content || asset.linkMeta?.url || "（无正文摘要，可下载上方团队存储原件查看）")}</div>
+        ${
+          state.detailSourceMode
+            ? `<div class="code-box">${esc(asset.content || asset.linkMeta?.url || "（无正文摘要，可下载上方团队存储原件查看）")}</div>`
+            : `<div class="md-doc">${renderMarkdownDoc(asset.content || asset.linkMeta?.url || "")}</div>`
+        }
       </div>
     `;
 
-    $("btnBackCloud").onclick = () => { state.activeView = "cloud"; renderMainContent(); };
+    $("btnBackCloud").onclick = () => { state.activeView = "cloud"; state.detailSourceMode = false; renderMainContent(); };
+    $("btnToggleDetailSource")?.addEventListener("click", () => {
+      state.detailSourceMode = !state.detailSourceMode;
+      renderAssetDetailView(host);
+    });
     $("btnIterateAsset")?.addEventListener("click", () => openAssetEditorModal({ team, existing: asset }));
     $("btnAssetHist").onclick = () => openAssetHistoryModal(team, asset, isAdmin && canWrite);
     $("btnToggleChecklist")?.addEventListener("click", async () => {
