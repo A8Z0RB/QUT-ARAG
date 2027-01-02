@@ -47,6 +47,7 @@ contextBridge.exposeInMainWorld("teamDock", {
   saveMarkdown: (opts) => ipcRenderer.invoke("asset:save-markdown", opts),
 
   copyText: (text) => ipcRenderer.invoke("util:copy-text", text),
+  openExternal: (url) => ipcRenderer.invoke("util:open-external", url),
 
   onDockState: (cb) => ipcRenderer.on("dock:state", (_ev, data) => cb(data)),
   onPollTick: (cb) => ipcRenderer.on("cloud:poll-tick", () => cb()),

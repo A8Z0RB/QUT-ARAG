@@ -3,51 +3,60 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none';" />
   <title>QUT-ARAG</title>
   <link rel="stylesheet" href="./dock.css" />
 </head>
 <body>
-  <!-- Main Frameless Window Shell -->
+  <!-- Windows 11 Light File Explorer Window Shell -->
   <div id="appShell" class="app-shell">
+    <!-- Win11 Mica Tab Strip Titlebar -->
     <header class="titlebar">
-      <div class="brand">
-        <span class="brand-icon" aria-hidden="true">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-            <circle cx="9.5" cy="12" r="5.5" stroke="#DCE4EE" stroke-width="2.1"/>
-            <circle cx="14.5" cy="12" r="5.5" stroke="#7FA6C9" stroke-width="2.1"/>
-          </svg>
-        </span>
-        <span class="brand-name">QUT-ARAG</span>
+      <div class="win-tab-strip">
+        <div class="win-tab active" id="winActiveTab">
+          <span class="win-tab-icon" id="winTabIcon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+              <path d="M2 6.5C2 5.4 2.9 4.5 4 4.5H9.2L11.2 6.5H20C21.1 6.5 22 7.4 22 8.5V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V6.5Z" fill="#F2BE38"/>
+              <path d="M2 9C2 8.17 2.67 7.5 3.5 7.5H20.5C21.33 7.5 22 8.17 22 9V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V9Z" fill="#FFD659"/>
+            </svg>
+          </span>
+          <span class="win-tab-title" id="winTabTitle">QUT-ARAG</span>
+        </div>
+        <button type="button" id="btnTabNewSpace" class="win-tab-add" title="新建或加入设计空间" aria-label="新建或加入设计空间">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+        </button>
       </div>
+
       <div class="title-controls">
-        <button type="button" id="btnRefreshAll" class="icon-btn" title="刷新云端数据" aria-label="刷新云端数据">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        <button type="button" id="btnRefreshAll" class="win-util-btn" title="刷新云端数据 (F5)" aria-label="刷新云端数据">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
         </button>
-        <button type="button" id="btnPin" class="icon-btn" title="置顶窗口" aria-label="置顶窗口">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 17v5M7 4h10l-1 6 3 3H5l3-3-1-6z"/></svg>
+        <button type="button" id="btnPin" class="win-util-btn" title="置顶窗口" aria-label="置顶窗口">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 17v5M7 4h10l-1 6 3 3H5l3-3-1-6z"/></svg>
         </button>
-        <button type="button" id="btnMaximize" class="icon-btn" title="最大化" aria-label="最大化">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+        <span class="win-cap-sep" aria-hidden="true"></span>
+        <button type="button" id="btnMinimize" class="win-cap-btn" title="最小化" aria-label="最小化">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="1" y1="6" x2="11" y2="6"/></svg>
         </button>
-        <button type="button" id="btnMinimize" class="icon-btn" title="最小化" aria-label="最小化">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <button type="button" id="btnMaximize" class="win-cap-btn" title="最大化" aria-label="最大化">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>
         </button>
-        <button type="button" id="btnHideTray" class="icon-btn" title="隐藏到系统托盘" aria-label="隐藏到系统托盘">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <button type="button" id="btnHideTray" class="win-cap-btn close" title="隐藏到系统托盘" aria-label="隐藏到系统托盘">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
         </button>
       </div>
     </header>
 
-    <!-- Auth View -->
+    <!-- Auth View (Win11 Light Fluent Card) -->
     <section id="authView" class="auth-wrap" style="display:none;">
       <div class="auth-card">
         <span class="brand-icon" aria-hidden="true">
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
-            <circle cx="9.5" cy="12" r="5.5" stroke="#DCE4EE" stroke-width="2.1"/>
-            <circle cx="14.5" cy="12" r="5.5" stroke="#7FA6C9" stroke-width="2.1"/>
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+            <path d="M2 6.5C2 5.4 2.9 4.5 4 4.5H9.2L11.2 6.5H20C21.1 6.5 22 7.4 22 8.5V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V6.5Z" fill="#E9B22F"/>
+            <path d="M2 9C2 8.17 2.67 7.5 3.5 7.5H20.5C21.33 7.5 22 8.17 22 9V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V9Z" fill="#FFD659"/>
           </svg>
         </span>
-        <h1 class="auth-title">QUT-ARAG</h1>
+        <h1 class="auth-title">QUT-ARAG 建筑知识库</h1>
         <div style="margin-bottom:16px;">
           <div class="seg" role="tablist">
             <button type="button" class="seg-btn active" id="tabLogin">登录</button>
@@ -75,61 +84,100 @@
       </div>
     </section>
 
-    <!-- Main Logged-In Shell -->
-    <div id="mainShell" class="body-shell" style="display:none;">
-      <!-- Left Sidebar (Expanded Mode) -->
-      <aside class="sidebar">
-        <div class="side-group">
-          <div class="side-org-head" id="sideOrgHead">
-            <div id="sideOrgName" class="side-org-name">空间工作台</div>
-            <div id="sideOrgSub" class="micro">全员标准底座与设计空间</div>
-          </div>
+    <!-- Main Logged-In Explorer Shell -->
+    <div id="mainShell" class="explorer-shell" style="display:none;">
+      <!-- Top Explorer Chrome (Address Bar + Command Bar rendered dynamically per active view) -->
+      <div id="explorerTopChrome" class="explorer-top-chrome"></div>
 
-          <div id="sideStandardList" style="margin-bottom:8px;"></div>
-
-          <div class="side-sub-tree">
-            <div class="side-head" style="padding-left:10px;">
-              <span>我的设计空间</span>
-              <button type="button" id="btnSideAddTeam" class="btn ghost sm" style="height:22px;padding:0 8px;font-size:11px;" title="新建或加入设计空间">+ 新建</button>
+      <!-- 3-Pane Body: Navigation Tree | Content Area | Optional Right Details Pane -->
+      <div class="body-shell">
+        <aside class="sidebar" aria-label="导航窗格">
+          <div class="side-scroll">
+            <div class="side-group">
+              <div class="side-org-head" id="sideOrgHead">
+                <div id="sideOrgName" class="side-org-name">此知识库</div>
+                <div id="sideOrgSub" class="micro">青岛理工大学建筑知识库</div>
+              </div>
+              <div id="sideStandardList" class="tree-group"></div>
             </div>
-            <div id="sideTeamList"></div>
-          </div>
-        </div>
 
-        <div class="side-group">
-          <div class="side-head"><span>工作台</span></div>
-          <div class="nav-row" id="navCloud" data-side-view="cloud"><span class="nav-row-title">云端知识库</span></div>
-          <div class="nav-row" id="navMcpSetup" data-side-view="mcp"><span class="nav-row-title">MCP 接入</span></div>
-          <div class="nav-row" id="navRoles" data-side-view="roles" style="display:none;"><span class="nav-row-title">角色权限</span></div>
-          <div class="nav-row" id="navStorage" data-side-view="storage"><span class="nav-row-title">总存储设置</span></div>
-        </div>
+            <div class="side-divider"></div>
 
-        <div class="side-footer">
-          <div id="btnAccountSettings" class="side-user-btn" role="button" tabindex="0" title="账号设置、修改姓名与密码">
-            <div id="sideUserName" class="nav-row-title" style="font-weight:500;">—</div>
-            <div id="sideUserRoleLine" class="side-role-line">
-              <span id="sideUserRole" class="micro">学生</span>
-              <button type="button" id="btnRedeemTeacher" class="role-link" style="display:none;" title="输入管理员发放的教师认证码升级为教师身份">教师认证</button>
+            <div class="side-group">
+              <div class="side-head">
+                <span>我的设计空间</span>
+                <button type="button" id="btnSideAddTeam" class="win-tree-add" title="新建或加入设计空间">+</button>
+              </div>
+              <div id="sideTeamList" class="tree-group"></div>
+            </div>
+
+            <div class="side-divider"></div>
+
+            <div class="side-group">
+              <div class="side-head"><span>系统与接入</span></div>
+              <div class="nav-row" id="navCloud" data-side-view="cloud">
+                <span class="nav-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M2 6.5C2 5.4 2.9 4.5 4 4.5H9.2L11.2 6.5H20C21.1 6.5 22 7.4 22 8.5V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V6.5Z" fill="#E9B22F"/><path d="M2 9C2 8.17 2.67 7.5 3.5 7.5H20.5C21.33 7.5 22 8.17 22 9V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V9Z" fill="#FFD659"/></svg>
+                </span>
+                <span class="nav-row-title">资源浏览器</span>
+              </div>
+              <div class="nav-row" id="navMcpSetup" data-side-view="mcp">
+                <span class="nav-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#0067C0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v6"/><path d="M8 6h8"/><rect x="5" y="8" width="14" height="8" rx="2"/><path d="M9 16v4"/><path d="M15 16v4"/></svg>
+                </span>
+                <span class="nav-row-title">MCP 接入</span>
+              </div>
+              <div class="nav-row" id="navRoles" data-side-view="roles" style="display:none;">
+                <span class="nav-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#4F5B66" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                </span>
+                <span class="nav-row-title">角色权限</span>
+              </div>
+              <div class="nav-row" id="navStorage" data-side-view="storage">
+                <span class="nav-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#4F5B66" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+                </span>
+                <span class="nav-row-title">总存储设置</span>
+              </div>
             </div>
           </div>
-          <button type="button" id="btnLogout" class="btn ghost sm">退出</button>
-        </div>
-      </aside>
 
-      <!-- Main Right Pane -->
-      <main class="main-pane">
-        <div id="uploadStrip" class="upload-strip" style="display:none;" role="status"></div>
-        <div id="mainContent" class="pane-scroll"></div>
-      </main>
+          <div class="side-footer">
+            <div id="btnAccountSettings" class="side-user-btn" role="button" tabindex="0" title="账号设置、修改姓名与密码">
+              <div id="sideUserName" class="nav-row-title" style="font-weight:500;">—</div>
+              <div id="sideUserRoleLine" class="side-role-line">
+                <span id="sideUserRole" class="micro">学生</span>
+                <button type="button" id="btnRedeemTeacher" class="role-link" style="display:none;" title="输入管理员发放的教师认证码升级为教师身份">教师认证</button>
+              </div>
+            </div>
+            <button type="button" id="btnLogout" class="btn ghost sm">退出</button>
+          </div>
+        </aside>
+
+        <!-- Main Right Area (Canvas + Optional Details Pane) -->
+        <main class="main-pane">
+          <div id="uploadStrip" class="upload-strip" style="display:none;" role="status"></div>
+          <div class="workspace-split">
+            <div id="mainContent" class="pane-scroll"></div>
+            <aside id="detailsPane" class="details-pane" style="display:none;" aria-label="详细信息窗格"></aside>
+          </div>
+        </main>
+      </div>
+
+      <!-- Authentic Windows 11 Bottom Status Bar -->
+      <footer id="statusBar" class="win-status-bar">
+        <div id="statusLeft" class="win-status-left tabular">就绪</div>
+        <div id="statusRight" class="win-status-right"></div>
+      </footer>
     </div>
   </div>
 
-  <!-- Reusable Dark Modal -->
+  <!-- Reusable Windows 11 Light ContentDialog Modal -->
   <div id="modalMask" class="modal-mask">
     <div id="modalPanel" class="modal-panel">
       <div class="modal-head">
         <h3 id="modalTitle" class="page-title">标题</h3>
-        <button type="button" id="modalClose" class="icon-btn" aria-label="关闭弹窗">✕</button>
+        <button type="button" id="modalClose" class="win-util-btn" aria-label="关闭弹窗">✕</button>
       </div>
       <div id="modalBody" class="modal-body"></div>
       <div id="modalFoot" class="modal-foot"></div>

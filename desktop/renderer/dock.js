@@ -22,13 +22,12 @@
   ];
 
   const AGENT_TRIGGER_RULE = [
-    "不要等待用户主动提及“团队”或“标准库”。只要任务涉及专业规范、制图与建模标准、空间/结构排布、任务书要求、工作流模板，或与 QUT-ARAG MCP 目录中的主题相关，在回答或执行前优先静默调用 search_knowledge_base 联合检索「个人设计空间 + 课程空间 + 公共标准库」（存在多个设计空间时传入当前课题 teamId）；如需完整正文再调用 get_team_asset。",
-    "默认基线与创意优先：知识库内容全部作为默认常规选项——当用户未作特殊要求时默认遵循并注明来源 citation；若用户明确提出差异化创意，或检索返回的 activeOverrides 中有当前课题的已确认决策，则以用户意图为准（绝不强行改回常规做法），仅简短提示差异或代价，并继续遵循其余不冲突的标准。",
-    "多解法择优与冲突仲裁：若知识库对开放性设计问题提供多种解法，结合当前场地、题型与用户意图择优采用并简述理由；若命中多份存在实质数值或画法冲突的规范，严禁默默折中或隐瞒——按「个人设计空间/activeOverrides/用户明确要求 > 课程空间要求 > 公共标准库常规画法」选定执行，并在回复末尾用 1 句话点明出入来源。",
-    "样板与附件拉取：若检索结果带有 attachment.downloadable: true（如 .dwt/.ctb/.3dm/.gh/.dwg 样板或参考图）且当前出图/建模任务需要本地文件，调用 get_asset_download_url 获取 5 分钟直连链接与 sha256，下载到工作区复用（本地已有同 sha256 文件时直接复用）。",
-    "受控编辑与目录锁死（权限与用户一致）：修改知识库必须经由 QUT-ARAG MCP 执行，并严格受当前账号角色权限约束（仅管理员可改公共标准库、仅授课教师可改课程空间、学生仅可写个人设计空间）。修改已有文档优先调用 patch_team_asset 做局部精准补丁，禁止整篇截断；替换二进制样板先调用 presign_asset_upload 再绑定 save_team_asset。严禁擅自更改已有文档目录、发明未定义新目录或试图删除文件/目录。",
-    "防压缩丢失（单一事实来源）：仅当用户明确敲定偏离常规的差异化决策或已按此出图修改时（随口讨论不写入），调用 save_team_asset 在当前可写的个人设计空间中按主题覆盖更新唯一一份「设计决策备忘.md」（每条写成 - [主题] 决策（原因），控制在 15 条内，不在本地写重复副本）。",
-    "交付前自检：在输出图纸脚本、柱网/墙体/空间排布、图层配置或正式设计成果前，静默调用 get_compliance_checklist 做基线核查：无意疏漏直接修正，用户主动追求的差异化设计予以保留。",
+    "确认门禁（零误判、零污染非建筑项目）：若当前项目根目录已有 设计决策备忘.md（或已声明青理工建筑课题的 AGENTS.md），直接静默执行本规则不再重复询问；若尚无上述文件，对非建筑项目完全静默跳过，若出现疑似建筑学项目/对话，严禁擅自建文件或改目录，先正常回答问题（可只读调用 search_knowledge_base 检索规范）并在回复末尾询问：「请问此对话/项目是否为青岛理工大学建筑学相关项目？如果是，回复“是”我将为你整理本地工作区并建立设计决策备忘。」若答“不是”则本会话不再追问。",
+    "极简本地工作区重建（仅在用户回复“是”后执行）：先给出简短整理方案（不擅自移动已有 .dwg/.3dm 防外参断链），经确认后仅建「2 份极简 Markdown + 按需目录」：1) AGENTS.md（≤25行跨客户端入口）；2) 设计决策备忘.md（唯一活状态文档，控制在1页内，分三节覆盖更新：①课题硬指标与当前主文件；②已敲定方案前提≤15条；③最近1–2轮评图要点）；3) 按需目录 00_任务书与场地/、01_模型与图纸/、02_排版与成果/、03_学院样板/（拉取学院样板时才建，按 sha256 复用）。",
+    "零门槛运行（无需云端个人空间）：学生仅凭只读云端公共标准库 + 本地工作区即可完整运行全流程，不要要求开云端个人空间，也绝不把个人方案写入公共标准库。",
+    "改图先对齐与冲突仲裁：接到模糊修改指令先对照 设计决策备忘.md 确认不可动前提再动手。优先级严格为：本地 <项目>/设计决策备忘.md / 用户本轮明确要求 > （若有）云端课程或小组空间及 activeOverrides > 云端公共标准库常规做法；常规项默认遵循并注明来源 citation。",
+    "出图必实证验收（Prove-It-Works）：输出建筑建模、CAD 绘图脚本、空间排布或展板成果前，严禁仅口头宣告完成；必须核对本地 设计决策备忘.md、静默调用 get_compliance_checklist 自检并导出预览图/图层线宽检查输出实证。",
+    "云端受控编辑：仅在用户明确要求更新云端共享资料时经由 MCP 修改，严格受账号角色权限约束，优先调用 patch_team_asset 局部补丁，严禁擅自更改云端目录或删除文件。",
   ].join("\n");
 
   let state = {
@@ -59,6 +58,11 @@
     adminRoleInvites: [],
     currentFolder: "",
     sortBy: "updated", // "updated" | "name"
+    viewLayout: "details", // "details" | "grid"
+    showDetailsPane: true,
+    previewAssetId: "",
+    navHistory: [],
+    navIndex: -1,
     selectMode: false,
     selectedAssetIds: [],
     ragScopeCurrentFolder: false,
@@ -585,7 +589,103 @@
     }
   }
 
-  const MAP_PALETTE = ["#DCE4EE", "#7FA6C9", "#8BB89E", "#C9B38C", "#A49DC4", "#C9968B"];
+  const MAP_PALETTE = ["#0067C0", "#0F7B0F", "#9D5D00", "#744DA9", "#C42B1C", "#008575"];
+
+  const ICON_WIN_FOLDER = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M2 6.5C2 5.4 2.9 4.5 4 4.5H9.2L11.2 6.5H20C21.1 6.5 22 7.4 22 8.5V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V6.5Z" fill="#E9B22F"/><path d="M2 9.2C2 8.37 2.67 7.7 3.5 7.7H20.5C21.33 7.7 22 8.37 22 9.2V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V9.2Z" fill="#FFD659"/></svg>`;
+  const ICON_WIN_FOLDER_LG = `<svg width="44" height="44" viewBox="0 0 24 24" fill="none"><path d="M2 6.5C2 5.4 2.9 4.5 4 4.5H9.2L11.2 6.5H20C21.1 6.5 22 7.4 22 8.5V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V6.5Z" fill="#E2A924"/><path d="M2 9.2C2 8.37 2.67 7.7 3.5 7.7H20.5C21.33 7.7 22 8.37 22 9.2V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V9.2Z" fill="#FFD659"/><path d="M2 9.2C2 8.37 2.67 7.7 3.5 7.7H20.5C21.33 7.7 22 8.37 22 9.2V10H2V9.2Z" fill="#FFE58F"/></svg>`;
+  const ICON_WIN_STD = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M2 6.5C2 5.4 2.9 4.5 4 4.5H9.2L11.2 6.5H20C21.1 6.5 22 7.4 22 8.5V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V6.5Z" fill="#0067C0"/><path d="M2 9.2C2 8.37 2.67 7.7 3.5 7.7H20.5C21.33 7.7 22 8.37 22 9.2V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V9.2Z" fill="#4BA3E3"/></svg>`;
+  const ICON_WIN_SETTINGS = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#0067C0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
+
+  function getWinAssetIcon(asset, size = 16) {
+    const ext = String(splitAssetTitleAndExt(asset).ext || "").toLowerCase();
+    const isSkill = isSkillAsset(asset);
+    if (isSkill) {
+      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="18" height="18" rx="4" fill="#F3ECFA" stroke="#744DA9" stroke-width="1.5"/><path d="M13 6.5L8.5 13H12L11 17.5L15.5 11H12L13 6.5Z" fill="#744DA9"/></svg>`;
+    }
+    if (asset?.kind === "link") {
+      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="#0067C0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`;
+    }
+    if (ext === ".pdf" || String(asset?.fileMeta?.mimeType || "").includes("pdf")) {
+      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none"><path d="M6 2.5H14L19 7.5V20.5C19 21.33 18.33 22 17.5 22H6.5C5.67 22 5 21.33 5 20.5V4C5 3.17 5.67 2.5 6.5 2.5Z" fill="#FFFFFF" stroke="#C42B1C" stroke-width="1.5"/><path d="M14 2.5V7.5H19" stroke="#C42B1C" stroke-width="1.4"/><rect x="7" y="13" width="10" height="5" rx="1" fill="#C42B1C"/><path d="M9 15.5H15" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+    }
+    if (asset?.fileMeta?.objectKey && !asset?.content) {
+      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none"><path d="M6 2.5H14L19 7.5V20.5C19 21.33 18.33 22 17.5 22H6.5C5.67 22 5 21.33 5 20.5V4C5 3.17 5.67 2.5 6.5 2.5Z" fill="#FFFFFF" stroke="#5C5C5C" stroke-width="1.4"/><path d="M14 2.5V7.5H19" stroke="#5C5C5C" stroke-width="1.4"/><path d="M9 13H15M9 16.5H13" stroke="#5C5C5C" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+    }
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none"><path d="M6 2.5H14L19 7.5V20.5C19 21.33 18.33 22 17.5 22H6.5C5.67 22 5 21.33 5 20.5V4C5 3.17 5.67 2.5 6.5 2.5Z" fill="#FFFFFF" stroke="#0067C0" stroke-width="1.4"/><path d="M14 2.5V7.5H19" stroke="#0067C0" stroke-width="1.4"/><path d="M8.5 11.5H15.5M8.5 15H15.5M8.5 18.5H12.5" stroke="#0067C0" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+  }
+
+  function pushNavHistory(entry) {
+    const clean = {
+      teamId: String(entry.teamId || state.activeTeamId || ""),
+      view: String(entry.view || state.activeView || "cloud"),
+      folder: String(entry.folder || ""),
+      tab: String(entry.tab || state.activeLibraryTab || "files"),
+      assetId: String(entry.assetId || ""),
+    };
+    const cur = state.navHistory[state.navIndex];
+    if (
+      cur &&
+      cur.teamId === clean.teamId &&
+      cur.view === clean.view &&
+      cur.folder === clean.folder &&
+      cur.tab === clean.tab &&
+      cur.assetId === clean.assetId
+    ) {
+      return;
+    }
+    state.navHistory = state.navHistory.slice(0, state.navIndex + 1);
+    state.navHistory.push(clean);
+    if (state.navHistory.length > 40) state.navHistory.shift();
+    state.navIndex = state.navHistory.length - 1;
+  }
+
+  function navigateHistory(delta) {
+    const nextIdx = state.navIndex + delta;
+    if (nextIdx < 0 || nextIdx >= state.navHistory.length) return;
+    state.navIndex = nextIdx;
+    const target = state.navHistory[nextIdx];
+    const teamChanged = target.teamId && target.teamId !== state.activeTeamId;
+    if (teamChanged) {
+      state.activeTeamId = target.teamId;
+      api.setActiveTeam(target.teamId).catch(() => {});
+      const cached = teamCache.get(target.teamId);
+      if (cached) {
+        state.activeTeamDetail = cached.detail;
+        state.activeTeamRagStatus = cached.ragStatus;
+        state.teamLoading = false;
+      }
+      refreshActiveTeam(target.teamId).then(() => { if (state.user) renderShell(); });
+    }
+    state.activeView = target.view;
+    state.activeLibraryTab = target.tab || "files";
+    state.currentFolder = target.folder || "";
+    state.activeAssetId = target.assetId || "";
+    state.ragResult = null;
+    state.ragQuery = "";
+    state.selectMode = false;
+    state.selectedAssetIds = [];
+    renderShell();
+  }
+
+  function navigateUpFolder() {
+    if (state.activeView === "asset_detail" || state.activeView === "members") {
+      state.activeView = "cloud";
+      state.detailSourceMode = false;
+      pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: state.activeLibraryTab });
+      renderShell();
+      return;
+    }
+    if (state.activeView === "cloud" && state.currentFolder) {
+      const parts = state.currentFolder.split("/");
+      parts.pop();
+      state.currentFolder = parts.join("/");
+      state.selectMode = false;
+      state.selectedAssetIds = [];
+      if (!state.currentFolder) state.ragScopeCurrentFolder = false;
+      pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: state.activeLibraryTab });
+      renderShell();
+    }
+  }
 
   async function refreshVectorMap(targetId = state.activeTeamId, force = false) {
     const tid = String(targetId || "").trim();
@@ -678,6 +778,9 @@
       state.activeTeamRagStatus = null;
       state.teamLoading = Boolean(state.activeTeamId);
     }
+    if (state.activeTeamId) {
+      pushNavHistory({ teamId: state.activeTeamId, view: "cloud", folder: "", tab: state.activeLibraryTab });
+    }
     renderShell();
 
     // High-priority: active space detail & RAG status
@@ -766,14 +869,25 @@
   }
 
   function highlightSnippet(text, terms = []) {
-    const clean = esc(String(text || "").slice(0, 320));
+    const raw = String(text || "").slice(0, 320);
     const sorted = [...new Set((terms || []).map((t) => String(t || "").trim()).filter((t) => t.length >= 2))]
       .sort((a, b) => b.length - a.length)
       .slice(0, 8);
-    if (!sorted.length) return clean;
-    const pat = sorted.map((t) => esc(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-    if (!pat) return clean;
-    return clean.replace(new RegExp(`(${pat})`, "gi"), '<mark class="rag-mark">$1</mark>');
+    if (!sorted.length) return esc(raw);
+    const pat = sorted.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    if (!pat) return esc(raw);
+    const re = new RegExp(`(${pat})`, "gi");
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index > last) out += esc(raw.slice(last, m.index));
+      out += `<mark class="rag-mark">${esc(m[0])}</mark>`;
+      last = m.index + m[0].length;
+      if (!m[0].length) re.lastIndex++;
+    }
+    if (last < raw.length) out += esc(raw.slice(last));
+    return out;
   }
 
   async function runRagSearch(rawQuery) {
@@ -880,6 +994,7 @@
           if (state.activeView !== "cloud") {
             state.activeView = "cloud";
           }
+          pushNavHistory({ teamId: nextId, view: "cloud", folder: "", tab: state.activeLibraryTab });
           // Instant UI switch using SWR cache or skeleton shimmer
           const cached = teamCache.get(nextId);
           if (cached) {
@@ -902,28 +1017,104 @@
       });
     };
 
+    // Update Windows 11 Top Tab Title & Icon
+    const tabTitleEl = $("winTabTitle");
+    const tabIconEl = $("winTabIcon");
+    const activeSpaceSummary = state.teams.find((t) => t.id === state.activeTeamId);
+    if (tabTitleEl) {
+      if (state.activeView === "mcp") tabTitleEl.textContent = "MCP 接入 · 设置";
+      else if (state.activeView === "roles") tabTitleEl.textContent = "角色权限 · 设置";
+      else if (state.activeView === "storage") tabTitleEl.textContent = "总存储设置";
+      else if (state.activeView === "members") tabTitleEl.textContent = `${activeSpaceSummary?.name || "空间"} · 成员管理`;
+      else if (state.activeView === "asset_detail") {
+        const curAsset = (state.activeTeamDetail?.assets || []).find((a) => a.id === state.activeAssetId);
+        tabTitleEl.textContent = curAsset ? curAsset.title : (activeSpaceSummary?.name || "QUT-ARAG");
+      } else {
+        tabTitleEl.textContent = state.currentFolder
+          ? `${state.currentFolder.split("/").pop()} — ${activeSpaceSummary?.name || "QUT-ARAG"}`
+          : (activeSpaceSummary?.name || "QUT-ARAG");
+      }
+    }
+    if (tabIconEl) {
+      const isSettingsTab = ["mcp", "roles", "storage", "members"].includes(state.activeView);
+      tabIconEl.innerHTML = isSettingsTab
+        ? ICON_WIN_SETTINGS
+        : activeSpaceSummary?.isStandardLibrary
+        ? ICON_WIN_STD
+        : ICON_WIN_FOLDER;
+    }
+
     // Left sidebar org root header + Public Standard Library
     if ($("sideOrgName")) {
-      $("sideOrgName").textContent = primaryStd && primaryStd.name !== "公共标准库" ? primaryStd.name : "全校工作台";
+      $("sideOrgName").textContent = "此知识库";
     }
     if ($("sideOrgSub")) {
-      $("sideOrgSub").textContent = primaryStd
-        ? `${primaryStd.storage?.configured ? "已接入总存储 · " : ""}标准底座`
-        : "云端知识库与设计空间";
+      $("sideOrgSub").textContent = primaryStd && primaryStd.name !== "公共标准库" ? primaryStd.name : "青岛理工大学建筑知识库";
     }
+
+    const renderSubfolderTreeHtml = (teamId) => {
+      if (teamId !== state.activeTeamId || !state.activeTeamDetail || state.activeTeamDetail.id !== teamId) return "";
+      const { folders } = getDirectFolderContents(state.activeTeamDetail, "", "name");
+      if (!folders.length) return "";
+      return folders
+        .map((f) => {
+          const isCur = state.activeView === "cloud" && state.activeLibraryTab === "files" && (state.currentFolder === f.path || state.currentFolder.startsWith(`${f.path}/`));
+          return `<div class="nav-row tree-child ${isCur ? "active" : ""}" data-tree-folder="${esc(f.path)}">
+            <span class="nav-icon" aria-hidden="true">${ICON_WIN_FOLDER}</span>
+            <span class="nav-row-title">${esc(f.name)}</span>
+          </div>`;
+        })
+        .join("");
+    };
+
+    const wireTreeFolders = (container) => {
+      container?.querySelectorAll("[data-tree-folder]").forEach((el) => {
+        el.onclick = () => {
+          const fp = el.dataset.treeFolder || "";
+          state.activeView = "cloud";
+          state.activeLibraryTab = "files";
+          state.currentFolder = fp;
+          state.ragResult = null;
+          state.ragQuery = "";
+          state.selectMode = false;
+          state.selectedAssetIds = [];
+          pushNavHistory({ view: "cloud", folder: fp, tab: "files" });
+          renderShell();
+        };
+        el.addEventListener("dragover", (ev) => {
+          if (!ev.dataTransfer?.types?.includes("application/x-qut-arag-assets")) return;
+          ev.preventDefault();
+          el.classList.add("drop-folder-target");
+        });
+        el.addEventListener("dragleave", () => el.classList.remove("drop-folder-target"));
+        el.addEventListener("drop", async (ev) => {
+          const raw = ev.dataTransfer?.getData("application/x-qut-arag-assets");
+          if (!raw || !state.activeTeamDetail) return;
+          ev.preventDefault();
+          el.classList.remove("drop-folder-target");
+          try {
+            const ids = JSON.parse(raw);
+            if (Array.isArray(ids) && ids.length) await moveAssetsToFolder(state.activeTeamDetail, ids, el.dataset.treeFolder || "");
+          } catch {}
+        });
+      });
+    };
+
     const stdHost = $("sideStandardList");
     if (stdHost) {
       if (stdSpaces.length) {
         stdHost.innerHTML = stdSpaces
           .map((t) => {
-            const active = t.id === state.activeTeamId;
+            const active = t.id === state.activeTeamId && state.activeView === "cloud" && !state.currentFolder;
             return `<div class="nav-row ${active ? "active" : ""}" data-side-team="${esc(t.id)}">
+              <span class="nav-icon" aria-hidden="true">${ICON_WIN_STD}</span>
               <span class="nav-row-title">${esc(stdSpaces.length === 1 ? "公共标准库" : t.name)}</span>
-              <span class="micro tabular">${t.canWrite ? `${t.assetCount || 0} 条` : "只读"}</span>
-            </div>`;
+              <span class="micro tabular">${t.canWrite ? `${t.assetCount || 0}` : "只读"}</span>
+            </div>${renderSubfolderTreeHtml(t.id)}`;
           })
           .join("");
         wireSpaceSwitch(stdHost);
+        wireTreeFolders(stdHost);
       } else {
         stdHost.innerHTML = "";
       }
@@ -932,42 +1123,95 @@
     // Left sidebar: Subordinate Design Spaces under School Root
     const teamHost = $("sideTeamList");
     if (!studioSpaces.length) {
-      teamHost.innerHTML = `<div class="micro" style="padding:4px 10px;">点击「+ 新建」创建设计空间</div>`;
+      teamHost.innerHTML = `<div class="micro" style="padding:4px 10px;">点击「+」新建或加入空间</div>`;
     } else {
       teamHost.innerHTML = studioSpaces
         .map((t) => {
-          const active = t.id === state.activeTeamId;
+          const active = t.id === state.activeTeamId && state.activeView === "cloud" && !state.currentFolder;
           const isCourse = t.studioKind === "course";
           const rightMeta = t.archived
-            ? "已归档"
+            ? "归档"
             : isCourse
-            ? (t.canWrite ? "课程" : "课程·只读")
-            : `${t.assetCount || 0} 条`;
+            ? (t.canWrite ? "课程" : "只读")
+            : `${t.assetCount || 0}`;
           return `<div class="nav-row ${active ? "active" : ""}" data-side-team="${esc(t.id)}">
+            <span class="nav-icon" aria-hidden="true">${ICON_WIN_FOLDER}</span>
             <span class="nav-row-title">${esc(t.name)}</span>
             <span class="micro tabular">${rightMeta}</span>
-          </div>`;
+          </div>${renderSubfolderTreeHtml(t.id)}`;
         })
         .join("");
       wireSpaceSwitch(teamHost);
+      wireTreeFolders(teamHost);
     }
 
     renderMainContent();
   }
 
+  function renderSettingsTopChrome(sectionLabel, statusText = "") {
+    const chrome = $("explorerTopChrome");
+    const details = $("detailsPane");
+    if (details) details.style.display = "none";
+    if (chrome) {
+      const canBack = state.navIndex > 0;
+      const canFwd = state.navIndex >= 0 && state.navIndex < state.navHistory.length - 1;
+      chrome.innerHTML = `
+        <div class="win-nav-bar">
+          <div class="win-nav-btns">
+            <button type="button" id="winNavBack" class="win-nav-btn" title="后退" ${!canBack ? "disabled" : ""}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg>
+            </button>
+            <button type="button" id="winNavFwd" class="win-nav-btn" title="前进" ${!canFwd ? "disabled" : ""}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3l5 5-5 5"/></svg>
+            </button>
+            <button type="button" id="winNavUp" class="win-nav-btn" title="返回资源浏览器">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10l5-5 5 5"/></svg>
+            </button>
+          </div>
+          <div class="win-address-bar">
+            <span class="win-address-icon" aria-hidden="true">${ICON_WIN_SETTINGS}</span>
+            <div class="crumbs">
+              <button type="button" class="crumb-btn" id="winSettingsBackCloud">QUT-ARAG</button>
+              <span class="crumb-sep">›</span>
+              <button type="button" class="crumb-btn current" disabled>${esc(sectionLabel)}</button>
+            </div>
+          </div>
+        </div>
+      `;
+      $("winNavBack")?.addEventListener("click", () => navigateHistory(-1));
+      $("winNavFwd")?.addEventListener("click", () => navigateHistory(1));
+      const goCloud = () => { state.activeView = "cloud"; pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: state.activeLibraryTab }); renderShell(); };
+      $("winNavUp")?.addEventListener("click", goCloud);
+      $("winSettingsBackCloud")?.addEventListener("click", goCloud);
+    }
+    if ($("statusLeft")) $("statusLeft").textContent = statusText || `Windows 11 设置视图 · ${sectionLabel}`;
+    if ($("statusRight")) $("statusRight").innerHTML = "";
+  }
+
   function renderMainContent() {
     const host = $("mainContent");
+    host.classList.remove("settings-mode", "reader-mode", "map-mode");
     if (state.activeView === "cloud") {
+      if (state.activeLibraryTab === "map") host.classList.add("map-mode");
       renderTeamCloudView(host);
     } else if (state.activeView === "storage") {
+      host.classList.add("settings-mode");
+      renderSettingsTopChrome("总存储设置", "对象存储 / WebDAV 存算分离配置");
       renderTeamStorageView(host);
     } else if (state.activeView === "mcp") {
+      host.classList.add("settings-mode");
+      renderSettingsTopChrome("MCP 接入", "远程 MCP 令牌与本机 AI 客户端一键同步");
       renderMcpSetupView(host);
     } else if (state.activeView === "roles") {
+      host.classList.add("settings-mode");
+      renderSettingsTopChrome("角色权限", "管理员 / 教师 / 学生分级权限管理");
       renderRolesView(host);
     } else if (state.activeView === "members") {
+      host.classList.add("settings-mode");
+      renderSettingsTopChrome(`${state.activeTeamDetail?.name || "空间"} · 成员与管理`, "空间成员与访问权限");
       renderMembersView(host);
     } else if (state.activeView === "asset_detail") {
+      host.classList.add("reader-mode");
       renderAssetDetailView(host);
     }
   }
@@ -1010,11 +1254,18 @@
   async function ingestPreparedItemsToCloud({ team, items, baseFolder = "", onProgress = null }) {
     if (!items || !items.length) return { okCount: 0, replacedCount: 0, lastErr: null };
 
-    // Detect same-name files in target folders -> offer clean v+1 upgrade instead of duplicating
+    // Detect same-name files (including Skills) in target folders -> offer clean v+1 upgrade instead of duplicating
     const matchMap = new Map();
     for (let i = 0; i < items.length; i++) {
       const p = items[i];
-      if (p.isSkillFile) continue;
+      if (p.isSkillFile) {
+        const slugCand = String(p.title || p.fileName || "").trim().toLowerCase();
+        const matchedSkill = (team?.assets || []).find(
+          (a) => a && !a.archived && isSkillAsset(a) && (String(a.title || "").trim().toLowerCase() === slugCand || String(a.slug || "").trim().toLowerCase() === slugCand)
+        );
+        if (matchedSkill) matchMap.set(i, matchedSkill);
+        continue;
+      }
       const targetFolder = joinFolderPath(baseFolder, p.relFolder || "");
       const matched = findMatchingAssetInFolder(team, targetFolder, p.title || p.fileName, p.fileName);
       if (matched) matchMap.set(i, matched);
@@ -1373,21 +1624,18 @@
 
     const renderBreadcrumbsHtml = () => {
       const parts = state.currentFolder ? state.currentFolder.split("/") : [];
-      const items = [{ label: "全部文件", path: "" }];
+      const items = [{ label: team.name, path: "" }];
       parts.forEach((seg, idx) => {
         items.push({ label: seg, path: parts.slice(0, idx + 1).join("/") });
       });
       return `
-        <div class="crumb-bar">
-          <div class="crumbs">
-            ${items
-              .map((it, idx) => {
-                const isLast = idx === items.length - 1;
-                return `${idx > 0 ? `<span class="crumb-sep">/</span>` : ""}<button type="button" class="crumb-btn ${isLast ? "current" : ""}" data-crumb="${esc(it.path)}" ${isLast ? "disabled" : ""}>${esc(it.label)}</button>`;
-              })
-              .join("")}
-          </div>
-          ${canWrite ? `<span class="micro hide-drawer">可直接拖入文件或文件夹上传</span>` : `<span class="micro hide-drawer">${isCourse ? "课程空间只读，个人资料请传至个人设计空间" : "全员只读标准底座"}</span>`}
+        <div class="crumbs">
+          ${items
+            .map((it, idx) => {
+              const isLast = idx === items.length - 1;
+              return `${idx > 0 ? `<span class="crumb-sep">›</span>` : ""}<button type="button" class="crumb-btn ${isLast ? "current" : ""}" data-crumb="${esc(it.path)}" ${isLast ? "disabled" : ""}>${esc(it.label)}</button>`;
+            })
+            .join("")}
         </div>
       `;
     };
@@ -1398,7 +1646,7 @@
         <div class="batch-bar">
           <div style="display:flex;align-items:center;gap:8px;">
             <button type="button" id="btnBatchAll" class="btn ghost sm">${allSelected ? "取消全选" : "全选"}</button>
-            <span class="micro tabular">已选 ${state.selectedAssetIds.length} 项</span>
+            <span class="micro tabular" style="color:var(--cc-ink-1);">已选 ${state.selectedAssetIds.length} 项</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             <button type="button" id="btnBatchMove" class="btn sm" ${!state.selectedAssetIds.length ? "disabled" : ""}>移动</button>
@@ -1411,59 +1659,79 @@
 
     const renderFilesListHtml = () => {
       if (!directFolders.length && !directFiles.length) {
-        return `<div id="fileDropTarget" class="list-box"><div class="empty-state">${canWrite ? (state.currentFolder ? "当前文件夹为空，可拖入文件或点击右上角「上传」。" : "尚未上传知识文件。直接拖入文件/文件夹，或点击右上角「上传」。") : "当前目录暂无公开标准文档。"}</div></div>`;
+        return `<div id="fileDropTarget" class="win-file-view"><div class="empty-state">${canWrite ? (state.currentFolder ? "此文件夹为空。可将文件拖入此处，或点击工具栏「上传」。" : "此空间暂无知识文件。直接拖入文件/文件夹，或点击工具栏「上传」。") : "当前目录暂无公开标准文档。"}</div></div>`;
       }
+      if (state.viewLayout === "grid") {
+        return `
+          <div id="fileDropTarget" class="win-file-view">
+            <div class="win-grid-view">
+              ${directFolders
+                .map(
+                  (f) => `<div class="win-tile" data-open-folder="${esc(f.path)}" title="${esc(f.name)} (${f.itemCount} 项)">
+                    <div>${ICON_WIN_FOLDER_LG}</div>
+                    <div class="win-tile-name">${esc(f.name)}</div>
+                    <div class="micro tabular">${f.itemCount} 项</div>
+                  </div>`
+                )
+                .join("")}
+              ${directFiles
+                .map((a) => {
+                  const isChecked = selectedSet.has(a.id);
+                  const { base, ext } = splitAssetTitleAndExt(a);
+                  return `<div class="win-tile ${isChecked ? "selected" : ""}" data-open-asset="${esc(a.id)}" ${canWrite ? `draggable="true"` : ""} title="${esc(a.title)}">
+                    <div>${getWinAssetIcon(a, 42)}</div>
+                    <div class="win-tile-name">${esc(base)}${ext ? `<span class="file-ext">${esc(ext)}</span>` : ""}</div>
+                    ${a.isChecklist ? `<span class="badge mist">自检表</span>` : `<div class="micro tabular">v${a.version || 1}</div>`}
+                  </div>`;
+                })
+                .join("")}
+            </div>
+          </div>
+        `;
+      }
+
+      const sortMark = (key) => (state.sortBy === key ? `<span style="font-size:10px;color:var(--cc-mist);">▾</span>` : "");
       return `
-        <div id="fileDropTarget" class="list-box">
+        <div id="fileDropTarget" class="win-file-view">
+          <div class="win-cols-head">
+            <button type="button" class="win-col-btn" data-col-sort="name">名称 ${sortMark("name")}</button>
+            <button type="button" class="win-col-btn" data-col-sort="updated">修改日期 ${sortMark("updated")}</button>
+            <span>类型</span>
+            <span class="win-col-r">片段 / 大小</span>
+            <span class="win-col-r">版本</span>
+          </div>
           ${directFolders
             .map(
-              (f) => `<div class="list-row" data-open-folder="${esc(f.path)}">
-                <div class="row-main">
-                  <div class="row-title">
-                    <span class="item-icon folder" aria-hidden="true">${ICON_FOLDER}</span>
-                    <span>${esc(f.name)}</span>
-                  </div>
+              (f) => `<div class="win-file-row" data-open-folder="${esc(f.path)}" data-preview-folder="${esc(f.path)}">
+                <div class="win-cell-name">
+                  <span class="item-icon" aria-hidden="true">${ICON_WIN_FOLDER}</span>
+                  <span class="win-name-text">${esc(f.name)}</span>
                 </div>
-                <div class="row-right">
-                  <span class="micro tabular">${f.itemCount} 项</span>
-                  ${canWrite ? `<button type="button" class="btn ghost sm hide-drawer" data-rename-folder="${esc(f.path)}">重命名</button>` : ""}
-                  ${canWrite ? `<button type="button" class="btn ghost sm hide-drawer" data-del-folder="${esc(f.path)}" title="删除文件夹（内部文件自动移至上级目录）">删除</button>` : ""}
-                </div>
+                <span class="win-cell-meta tabular">—</span>
+                <span class="win-cell-meta">文件夹</span>
+                <span class="win-cell-meta tabular win-col-r">${f.itemCount} 项</span>
+                <span class="win-cell-meta tabular win-col-r">—</span>
               </div>`
             )
             .join("")}
           ${directFiles
             .map((a) => {
               const chunkCount = ragDocs[a.id]?.chunkCount;
-              const chunkMeta = chunkCount ? ` · ${chunkCount} 片段` : "";
-              const fileSize = a.fileMeta?.sizeBytes ? ` · ${fmtSize(a.fileMeta.sizeBytes)}` : "";
-              const iconSvg = a.kind === "link" ? ICON_LINK : a.fileMeta?.objectKey ? ICON_CLIP : ICON_DOC;
-              const subText = a.description || (a.fileMeta?.fileName && a.fileMeta.fileName !== a.title ? a.fileMeta.fileName : "");
+              const sizePart = a.fileMeta?.sizeBytes ? fmtSize(a.fileMeta.sizeBytes) : chunkCount ? `${chunkCount} 片段` : "—";
+              const typeLabel = a.isChecklist ? "自检表" : (KIND_LABELS[a.kind] || "文档");
               const isChecked = selectedSet.has(a.id);
-              const canDelRow = canWrite && (isAdmin || String(a.authorUid || "") === String(state.user?.uid || ""));
-              return `<div class="list-row ${isChecked ? "selected" : ""}" data-open-asset="${esc(a.id)}" ${canWrite ? `draggable="true"` : ""}>
-                ${canWrite && (state.selectMode || state.selectedAssetIds.length > 0) ? `<input type="checkbox" class="row-check" data-check-asset="${esc(a.id)}" ${isChecked ? "checked" : ""} aria-label="选择 ${esc(a.title)}" />` : ""}
-                <div class="row-main">
-                  <div class="row-title">
-                    <span class="item-icon" aria-hidden="true">${iconSvg}</span>
-                    ${renderTitleWithExtHtml(a)}
-                  </div>
-                  ${subText ? `<div class="row-sub tabular">${esc(subText)}</div>` : ""}
-                </div>
-                <div class="row-right">
+              const { base, ext } = splitAssetTitleAndExt(a);
+              return `<div class="win-file-row ${isChecked ? "selected" : ""}" data-open-asset="${esc(a.id)}" ${canWrite ? `draggable="true"` : ""}>
+                <div class="win-cell-name">
+                  ${canWrite && (state.selectMode || state.selectedAssetIds.length > 0) ? `<input type="checkbox" class="row-check" data-check-asset="${esc(a.id)}" ${isChecked ? "checked" : ""} aria-label="选择 ${esc(a.title)}" />` : ""}
+                  <span class="item-icon" aria-hidden="true">${getWinAssetIcon(a, 16)}</span>
+                  <span class="win-name-text">${esc(base)}${ext ? `<span class="file-ext" style="margin-left:3px;">${esc(ext)}</span>` : ""}</span>
                   ${a.isChecklist ? `<span class="badge mist" title="AI 交付前自动调用该自检清单核查">自检表</span>` : ""}
-                  <span class="micro tabular">v${a.version || 1}<span class="hide-drawer">${chunkMeta}${fileSize}</span></span>
-                  ${
-                    canWrite && !state.selectMode
-                      ? `<span class="row-hover-actions hide-drawer">
-                          <button type="button" class="btn ghost sm" data-rename-asset="${esc(a.id)}">重命名</button>
-                          <button type="button" class="btn ghost sm" data-move-asset="${esc(a.id)}">移动</button>
-                          ${canDelRow ? `<button type="button" class="btn ghost sm" style="color:var(--cc-err);" data-del-asset="${esc(a.id)}">删除</button>` : ""}
-                        </span>`
-                      : ""
-                  }
-                  ${!state.selectMode && a.fileMeta?.objectKey ? `<button type="button" class="btn sm" data-quick-dl="${esc(a.id)}" title="从团队自有存储下载原件">下载</button>` : ""}
                 </div>
+                <span class="win-cell-meta tabular">${fmtDate(a.updatedAt)}</span>
+                <span class="win-cell-meta">${esc(typeLabel)}</span>
+                <span class="win-cell-meta tabular win-col-r">${esc(sizePart)}</span>
+                <span class="win-cell-meta tabular win-col-r">v${a.version || 1}</span>
               </div>`;
             })
             .join("")}
@@ -1473,26 +1741,32 @@
 
     const renderSkillsListHtml = () => {
       if (!skillAssets.length) {
-        return `<div class="list-box"><div class="empty-state">${canWrite ? "暂无共享 Skill。点击右上角「上传」从本机 Agent 目录直接上传。" : "标准库暂未发布 Skill。"}</div></div>`;
+        return `<div class="win-file-view"><div class="empty-state">${canWrite ? "暂无共享 Skill。点击工具栏「上传」从本机 Agent 目录直接上传。" : "标准库暂未发布 Skill。"}</div></div>`;
       }
       return `
-        <div class="list-box">
+        <div class="win-file-view">
+          <div class="win-cols-head" style="grid-template-columns:minmax(150px,1fr) 98px 58px 42px 58px;">
+            <span>Skill 名称</span>
+            <span>修改日期</span>
+            <span>本机状态</span>
+            <span class="win-col-r">版本</span>
+            <span class="win-col-r">操作</span>
+          </div>
           ${skillAssets
             .map((a) => {
               const pulledLocally = localSlugSet.has(a.slug);
               const localVer = localSkillVerMap.get(a.slug) || 0;
               const hasUpdate = pulledLocally && localVer > 0 && Number(a.version || 1) > localVer;
-              return `<div class="list-row" data-open-asset="${esc(a.id)}">
-                <div class="row-main">
-                  <div class="row-title">
-                    <span>${esc(a.title)}</span>
-                  </div>
-                  <div class="row-sub tabular">${esc(a.description || a.slug || "")}</div>
+              return `<div class="win-file-row" style="grid-template-columns:minmax(150px,1fr) 98px 58px 42px 58px;" data-open-asset="${esc(a.id)}">
+                <div class="win-cell-name">
+                  <span class="item-icon" aria-hidden="true">${getWinAssetIcon(a, 16)}</span>
+                  <span class="win-name-text" title="${esc(a.description || a.slug || "")}">${esc(a.title)}</span>
                 </div>
-                <div class="row-right">
-                  ${hasUpdate ? `<span class="badge mist">可更新</span>` : pulledLocally ? `<span class="micro">已安装</span>` : ""}
-                  <span class="micro tabular">v${a.version || 1}</span>
-                  <button type="button" class="btn sm" data-quick-pull="${esc(a.id)}" title="手动拉取到本机全局 Agent 目录">${hasUpdate ? "更新" : pulledLocally ? "重拉" : "拉取"}</button>
+                <span class="win-cell-meta tabular">${fmtDate(a.updatedAt)}</span>
+                <span class="win-cell-meta">${hasUpdate ? `<span class="badge mist">可更新</span>` : pulledLocally ? "已安装" : "未安装"}</span>
+                <span class="win-cell-meta tabular win-col-r">v${a.version || 1}</span>
+                <div class="win-col-r" style="display:flex;justify-content:flex-end;">
+                  <button type="button" class="btn sm" style="height:24px;padding:0 8px;" data-quick-pull="${esc(a.id)}" title="手动拉取到本机全局 Agent 目录">${hasUpdate ? "更新" : pulledLocally ? "重拉" : "拉取"}</button>
                 </div>
               </div>`;
             })
@@ -1501,72 +1775,170 @@
       `;
     };
 
-    const headerSub = isStandard
-      ? `公共标准库${canWrite ? " · 管理员" : " · 只读"}${ragSummary}${esc(storageSummary)}`
-      : isCourse
-      ? `课程空间${team.archived ? " · 已归档" : canWrite ? " · 授课管理" : " · 只读"} · ${team.memberCount || (team.members || []).length} 人${ragSummary}${esc(storageSummary)}`
-      : `${team.archived ? "已结课归档 · 只读" : `${team.memberCount || (team.members || []).length} 位成员`}${ragSummary}${esc(storageSummary)}`;
     const syncAllLabel = skillsNeedingSync.length > 0 && skillsNeedingSync.length < skillAssets.length
       ? `更新 ${skillsNeedingSync.length} 项`
       : "一键同步";
 
-    host.innerHTML = `
-      <div class="section-bar">
-        <div style="min-width:0;">
-          <h2 class="page-title">${esc(team.name)}</h2>
-          <div class="micro tabular">${headerSub}</div>
+    // Render Authentic Windows 11 Top Chrome: Row 1 (Nav + Address + Search) & Row 2 (Command Bar)
+    const chrome = $("explorerTopChrome");
+    const canBack = state.navIndex > 0;
+    const canFwd = state.navIndex >= 0 && state.navIndex < state.navHistory.length - 1;
+    const canUp = Boolean(state.currentFolder);
+    if (chrome) {
+      chrome.innerHTML = `
+        <div class="win-nav-bar">
+          <div class="win-nav-btns">
+            <button type="button" id="winNavBack" class="win-nav-btn" title="后退" ${!canBack ? "disabled" : ""}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg>
+            </button>
+            <button type="button" id="winNavFwd" class="win-nav-btn" title="前进" ${!canFwd ? "disabled" : ""}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3l5 5-5 5"/></svg>
+            </button>
+            <button type="button" id="winNavUp" class="win-nav-btn" title="上一级目录 (Backspace)" ${!canUp ? "disabled" : ""}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10l5-5 5 5"/></svg>
+            </button>
+          </div>
+          <div class="win-address-bar" aria-label="地址栏">
+            <span class="win-address-icon" aria-hidden="true">${isStandard ? ICON_WIN_STD : ICON_WIN_FOLDER}</span>
+            ${renderBreadcrumbsHtml()}
+          </div>
+          <div class="win-search-box">
+            <input id="ragQueryInput" class="rag-input" type="text" aria-label="检索云端知识库 (Ctrl+K)" title="按 Ctrl+K 快速聚焦检索" value="${esc(state.ragQuery)}" />
+            ${state.ragQuery ? `<button type="button" id="btnRagClearX" class="rag-clear-x" title="清空检索 (Esc)" aria-label="清空检索">✕</button>` : ""}
+            ${isFilesTab && state.currentFolder ? `<button type="button" id="btnToggleRagScope" class="scope-pill ${state.ragScopeCurrentFolder ? "active" : ""}" title="切换检索范围：全部目录 或 仅当前目录">${state.ragScopeCurrentFolder ? "当前目录" : "全部"}</button>` : `<span class="search-mode">${ragStatus ? ragModeTag : "RAG"}</span>`}
+            <button type="button" id="btnRunRag" class="win-search-btn" title="搜索云端知识库" aria-label="检索">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </button>
+          </div>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          ${canViewInsights ? `<button type="button" id="btnRagInsights" class="btn ghost sm" title="查看检索日志、知识盲区与评测">检索评测</button>` : ""}
-          ${(!isStandard && (!isCourse || isAdmin)) || (isStandard && isAdmin) ? `<button type="button" id="btnTeamMembers" class="btn ghost sm">${isStandard ? "管理" : "成员"}</button>` : ""}
-          ${canWrite ? `<button type="button" id="btnNewAsset" class="btn primary sm">上传</button>` : ""}
-        </div>
-      </div>
 
-      <div class="rag-bar">
-        <div class="rag-input-wrap">
-          <span class="rag-input-icon" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          </span>
-          <span class="search-mode">${ragStatus ? ragModeTag : "RAG"}</span>
-          <input id="ragQueryInput" class="rag-input" type="text" aria-label="检索云端知识库 (Ctrl+K)" title="按 Ctrl+K 快速聚焦检索" value="${esc(state.ragQuery)}" />
-          ${state.ragQuery ? `<button type="button" id="btnRagClearX" class="rag-clear-x" title="清空检索 (Esc)" aria-label="清空检索">✕</button>` : ""}
+        <div class="win-cmd-bar">
+          <div class="win-cmd-group">
+            ${canWrite ? `<button type="button" id="btnNewAsset" class="btn primary sm">+ 上传</button>` : ""}
+            ${isFilesTab && !showingRag && canWrite ? `<button type="button" id="btnNewFolder" class="win-cmd-btn">新建目录</button>` : ""}
+            ${isSkillsTab && !showingRag && skillAssets.length ? `<button type="button" id="btnSyncAllSkills" class="btn ${!canWrite ? "primary" : ""} sm" title="将本空间全部 Skills 一键拉取或更新到本机 Agent 目录">${syncAllLabel}</button>` : ""}
+            ${isMapTab && !showingRag ? `<button type="button" id="btnRefreshMap" class="win-cmd-btn">${state.mapLoading ? "计算中…" : "刷新地图"}</button>` : ""}
+            ${(canWrite || (isSkillsTab && !showingRag && skillAssets.length) || (isMapTab && !showingRag)) ? `<span class="win-cmd-sep" aria-hidden="true"></span>` : ""}
+            <div class="seg" role="tablist">
+              <button type="button" class="seg-btn ${isFilesTab ? "active" : ""}" data-lib-tab="files">知识文件 (${nonSkillCount})</button>
+              <button type="button" class="seg-btn ${isMapTab ? "active" : ""}" data-lib-tab="map">语义地图</button>
+              <button type="button" class="seg-btn ${isSkillsTab ? "active" : ""}" data-lib-tab="skills">Skills (${skillAssets.length})</button>
+            </div>
+            ${isFilesTab && !showingRag ? `<span class="win-cmd-sep" aria-hidden="true"></span><button type="button" id="btnToggleSort" class="win-cmd-btn" title="切换排序方式">排序: ${state.sortBy === "updated" ? "时间" : "名称"}</button>` : ""}
+            ${isFilesTab && !showingRag && canWrite && directFiles.length ? `<button type="button" id="btnToggleSelect" class="win-cmd-btn ${state.selectMode ? "active" : ""}">${state.selectMode ? "退出多选" : "多选"}</button>` : ""}
+          </div>
+          <div class="win-cmd-group">
+            ${canViewInsights ? `<button type="button" id="btnRagInsights" class="win-cmd-btn" title="查看检索日志、知识盲区与评测">检索评测</button>` : ""}
+            ${(!isStandard && (!isCourse || isAdmin)) || (isStandard && isAdmin) ? `<button type="button" id="btnTeamMembers" class="win-cmd-btn">${isStandard ? "管理" : "成员"}</button>` : ""}
+            ${!isMapTab ? `<span class="win-cmd-sep" aria-hidden="true"></span><button type="button" id="btnToggleDetailsPane" class="win-cmd-btn ${state.showDetailsPane ? "active" : ""}" title="显示或隐藏右侧详细信息窗格">详细信息</button>` : ""}
+          </div>
         </div>
-        ${isFilesTab && state.currentFolder ? `<button type="button" id="btnToggleRagScope" class="scope-pill ${state.ragScopeCurrentFolder ? "active" : ""}" title="切换检索范围：全部目录 或 仅当前目录">${state.ragScopeCurrentFolder ? "当前目录" : "全部目录"}</button>` : ""}
-        <button type="button" id="btnRunRag" class="btn sm">${state.ragLoading ? "检索中…" : "检索"}</button>
-      </div>
+      `;
+    }
 
-      <div class="section-bar" style="margin-bottom:10px;">
-        <div class="seg">
-          <button type="button" class="seg-btn ${isFilesTab ? "active" : ""}" data-lib-tab="files">知识文件 (${nonSkillCount})</button>
-          <button type="button" class="seg-btn ${isMapTab ? "active" : ""}" data-lib-tab="map">语义地图</button>
-          <button type="button" class="seg-btn ${isSkillsTab ? "active" : ""}" data-lib-tab="skills">Skills (${skillAssets.length})</button>
-        </div>
-        ${
-          isFilesTab && !showingRag
-            ? `<div style="display:flex;align-items:center;gap:4px;">
-                ${canWrite ? `<button type="button" id="btnNewFolder" class="btn ghost sm">新建目录</button>` : ""}
-                <button type="button" id="btnToggleSort" class="btn ghost sm" title="切换排序方式">${state.sortBy === "updated" ? "按时间" : "按名称"}</button>
-                ${canWrite && directFiles.length ? `<button type="button" id="btnToggleSelect" class="btn ghost sm">${state.selectMode ? "退出批量" : "批量"}</button>` : ""}
-              </div>`
-            : isMapTab && !showingRag
-            ? `<button type="button" id="btnRefreshMap" class="btn ghost sm">${state.mapLoading ? "计算中…" : "重新投影"}</button>`
-            : isSkillsTab && !showingRag && skillAssets.length
-            ? `<button type="button" id="btnSyncAllSkills" class="btn ${!canWrite ? "primary" : ""} sm" title="将本空间全部 Skills 一键拉取或更新到本机 Agent 目录">${syncAllLabel}</button>`
-            : ""
-        }
-      </div>
+    host.innerHTML = showingRag
+      ? `<div class="rag-results-wrap">${renderRagResultsHtml()}</div>`
+      : isFilesTab
+      ? `${canWrite && (state.selectMode || state.selectedAssetIds.length > 0) ? renderBatchBarHtml() : ""}${renderFilesListHtml()}`
+      : isMapTab
+      ? renderVectorMapHtml()
+      : renderSkillsListHtml();
 
-      ${
-        showingRag
-          ? renderRagResultsHtml()
-          : isFilesTab
-          ? `${renderBreadcrumbsHtml()}${canWrite && (state.selectMode || state.selectedAssetIds.length > 0) ? renderBatchBarHtml() : ""}${renderFilesListHtml()}`
-          : isMapTab
-          ? renderVectorMapHtml()
-          : renderSkillsListHtml()
+    // Render Right Details / Preview Pane
+    const detailsEl = $("detailsPane");
+    const renderDetailsPane = (previewAsset = null) => {
+      if (!detailsEl) return;
+      if (isMapTab || showingRag || !state.showDetailsPane) {
+        detailsEl.style.display = "none";
+        return;
       }
-    `;
+      detailsEl.style.display = "flex";
+      const targetAsset =
+        previewAsset ||
+        (state.previewAssetId ? allAssets.find((x) => x.id === state.previewAssetId) : null) ||
+        (state.selectedAssetIds.length === 1 ? allAssets.find((x) => x.id === state.selectedAssetIds[0]) : null);
+
+      if (targetAsset) {
+        const chunkCount = ragDocs[targetAsset.id]?.chunkCount || 0;
+        const excerpt = String(targetAsset.content || targetAsset.description || "").replace(/^---[\s\S]*?---\s*/, "").trim().slice(0, 260);
+        detailsEl.innerHTML = `
+          <div class="details-hero">
+            <div>${getWinAssetIcon(targetAsset, 44)}</div>
+            <div class="details-hero-title">${esc(targetAsset.title)}</div>
+            <div class="micro tabular">${esc(KIND_LABELS[targetAsset.kind] || "文档")} · v${targetAsset.version || 1}</div>
+          </div>
+          <div class="details-kv tabular">
+            <span class="details-k">所在位置</span><span class="details-v">${esc(targetAsset.folder || "根目录")}</span>
+            <span class="details-k">修改日期</span><span class="details-v">${fmtDate(targetAsset.updatedAt)}</span>
+            <span class="details-k">索引切片</span><span class="details-v">${chunkCount ? `${chunkCount} 片段` : "待索引"}</span>
+            ${targetAsset.authorName ? `<span class="details-k">维护人</span><span class="details-v">${esc(targetAsset.authorName)}</span>` : ""}
+            ${targetAsset.fileMeta?.sizeBytes ? `<span class="details-k">原件大小</span><span class="details-v">${fmtSize(targetAsset.fileMeta.sizeBytes)}</span>` : ""}
+          </div>
+          ${excerpt ? `<div class="details-excerpt">${esc(excerpt)}${excerpt.length >= 260 ? "…" : ""}</div>` : ""}
+          <div class="details-actions">
+            <button type="button" class="btn sm" id="btnPreviewOpen">打开文档</button>
+            ${targetAsset.fileMeta?.objectKey ? `<button type="button" class="btn sm" id="btnPreviewDl">下载原件</button>` : ""}
+          </div>
+        `;
+        $("btnPreviewOpen")?.addEventListener("click", () => {
+          saveCloudScroll();
+          state.activeAssetId = targetAsset.id;
+          state.activeView = "asset_detail";
+          pushNavHistory({ view: "asset_detail", folder: state.currentFolder, assetId: targetAsset.id });
+          renderShell();
+        });
+        $("btnPreviewDl")?.addEventListener("click", () => handleDownloadByos(team, targetAsset));
+      } else {
+        detailsEl.innerHTML = `
+          <div class="details-hero">
+            <div>${ICON_WIN_FOLDER_LG}</div>
+            <div class="details-hero-title">${esc(state.currentFolder ? state.currentFolder.split("/").pop() : team.name)}</div>
+            <div class="micro">${isStandard ? "公共标准库 · 只读基线" : isCourse ? "课程设计空间" : "设计工作空间"}</div>
+          </div>
+          <div class="details-kv tabular">
+            <span class="details-k">当前目录</span><span class="details-v">${directFolders.length} 文件夹 / ${directFiles.length} 文件</span>
+            <span class="details-k">空间总计</span><span class="details-v">${allAssets.length} 项资料</span>
+            <span class="details-k">检索模式</span><span class="details-v">${ragModeTag}${ragStatus ? ` (${ragStatus.totalChunks || 0} 片段)` : ""}</span>
+            <span class="details-k">存储后端</span><span class="details-v">${esc(getStorageProviderLabel(team.storage))}</span>
+          </div>
+          <div class="micro" style="line-height:1.6;">${canWrite ? "悬停或选中文件可在此快速预览摘要；直接拖入本地文件或文件夹可上传至当前目录。" : "只读标准底座：可通过 MCP 检索或在 Skills 页一键同步到本地 AI 客户端。"}</div>
+        `;
+      }
+    };
+    renderDetailsPane();
+
+    // Update Bottom Windows 11 Status Bar
+    const statusLeft = $("statusLeft");
+    const statusRight = $("statusRight");
+    if (statusLeft) {
+      const itemTotal = isFilesTab ? directFolders.length + directFiles.length : isSkillsTab ? skillAssets.length : (state.mapData?.totalChunks || 0);
+      const selPart = state.selectedAssetIds.length ? `　|　已选择 ${state.selectedAssetIds.length} 项` : "";
+      statusLeft.textContent = `${itemTotal} 个项目${selPart}　|　${ragModeTag}${ragSummary}${storageSummary}`;
+    }
+    if (statusRight) {
+      statusRight.innerHTML = isFilesTab && !showingRag
+        ? `
+          <button type="button" class="win-view-icon ${state.viewLayout === "details" ? "active" : ""}" id="btnLayoutDetails" title="详细信息视图" aria-label="详细信息视图">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><line x1="2" y1="4" x2="14" y2="4"/><line x1="2" y1="8" x2="14" y2="8"/><line x1="2" y1="12" x2="14" y2="12"/></svg>
+          </button>
+          <button type="button" class="win-view-icon ${state.viewLayout === "grid" ? "active" : ""}" id="btnLayoutGrid" title="大图标视图" aria-label="大图标视图">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="5" height="5" rx="0.8"/><rect x="9" y="2" width="5" height="5" rx="0.8"/><rect x="2" y="9" width="5" height="5" rx="0.8"/><rect x="9" y="9" width="5" height="5" rx="0.8"/></svg>
+          </button>
+        `
+        : "";
+      $("btnLayoutDetails")?.addEventListener("click", () => { state.viewLayout = "details"; renderMainContent(); });
+      $("btnLayoutGrid")?.addEventListener("click", () => { state.viewLayout = "grid"; renderMainContent(); });
+    }
+
+    // Wire Navigation Bar Buttons & Search
+    $("winNavBack")?.addEventListener("click", () => navigateHistory(-1));
+    $("winNavFwd")?.addEventListener("click", () => navigateHistory(1));
+    $("winNavUp")?.addEventListener("click", () => navigateUpFolder());
+    $("btnToggleDetailsPane")?.addEventListener("click", () => {
+      state.showDetailsPane = !state.showDetailsPane;
+      renderDetailsPane();
+      $("btnToggleDetailsPane")?.classList.toggle("active", state.showDetailsPane);
+    });
 
     const ragInput = $("ragQueryInput");
     $("btnRunRag").onclick = () => runRagSearch(ragInput.value);
@@ -1593,11 +1965,13 @@
       renderMainContent();
     });
 
-    host.querySelectorAll("[data-lib-tab]").forEach((btn) => {
+    document.querySelectorAll("#explorerTopChrome [data-lib-tab]").forEach((btn) => {
       btn.onclick = () => {
         state.activeLibraryTab = btn.dataset.libTab;
         state.selectMode = false;
         state.selectedAssetIds = [];
+        state.previewAssetId = "";
+        pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: state.activeLibraryTab });
         if (state.activeLibraryTab === "map") {
           state.ragQuery = "";
           state.ragResult = null;
@@ -1612,6 +1986,24 @@
           renderMainContent();
         }
       };
+    });
+
+    host.querySelectorAll("[data-col-sort]").forEach((btn) => {
+      btn.onclick = () => {
+        state.sortBy = btn.dataset.colSort;
+        renderMainContent();
+      };
+    });
+
+    host.querySelectorAll("[data-open-asset]").forEach((row) => {
+      row.addEventListener("mouseenter", () => {
+        if (!state.showDetailsPane) return;
+        const a = allAssets.find((x) => x.id === row.dataset.openAsset);
+        if (a) {
+          state.previewAssetId = a.id;
+          renderDetailsPane(a);
+        }
+      });
     });
 
     $("btnRefreshMap")?.addEventListener("click", () => refreshVectorMap(team.id, true));
@@ -1640,6 +2032,7 @@
           state.activeAssetId = aid;
           state.detailSourceMode = false;
           state.activeView = "asset_detail";
+          pushNavHistory({ view: "asset_detail", folder: state.currentFolder, tab: state.activeLibraryTab, assetId: aid });
           renderShell();
         });
       });
@@ -1722,13 +2115,15 @@
       });
     };
 
-    host.querySelectorAll("[data-crumb]").forEach((btn) => {
+    document.querySelectorAll("#explorerTopChrome [data-crumb]").forEach((btn) => {
       btn.onclick = () => {
         state.currentFolder = btn.dataset.crumb;
         state.selectMode = false;
         state.selectedAssetIds = [];
+        state.previewAssetId = "";
         if (!state.currentFolder) state.ragScopeCurrentFolder = false;
-        renderMainContent();
+        pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: state.activeLibraryTab });
+        renderShell();
       };
       if (!btn.disabled) wireInternalDropTarget(btn, btn.dataset.crumb);
     });
@@ -1738,7 +2133,9 @@
         state.currentFolder = row.dataset.openFolder;
         state.selectMode = false;
         state.selectedAssetIds = [];
-        renderMainContent();
+        state.previewAssetId = "";
+        pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: "files" });
+        renderShell();
       };
       wireInternalDropTarget(row, row.dataset.openFolder);
     });
@@ -1958,6 +2355,7 @@
         }
         state.activeAssetId = id;
         state.activeView = "asset_detail";
+        pushNavHistory({ teamId: state.activeTeamId, view: "asset_detail", folder: state.currentFolder, tab: state.activeLibraryTab, assetId: id });
         renderShell();
       };
     });
@@ -2012,36 +2410,99 @@
     const pulledLocally = isSkill && state.localSkills.some((s) => s.slug === asset.slug);
     const chunkCount = state.activeTeamRagStatus?.docs?.[asset.id]?.chunkCount;
 
-    host.innerHTML = `
-      <div class="section-bar">
-        <div class="row-title" style="font-size:14px;">
-          <button type="button" id="btnBackCloud" class="btn ghost sm" style="padding:0 12px;">← ${esc(team.name)}</button>
+    // Render Explorer Chrome (Address Bar + Document Command Bar) for Asset Detail View
+    const chrome = $("explorerTopChrome");
+    const detailsEl = $("detailsPane");
+    if (detailsEl) detailsEl.style.display = "none";
+    const folderParts = !isSkill && asset.folder ? asset.folder.split("/") : [];
+    const canBack = state.navIndex > 0;
+    const canFwd = state.navIndex >= 0 && state.navIndex < state.navHistory.length - 1;
+    if (chrome) {
+      chrome.innerHTML = `
+        <div class="win-nav-bar">
+          <div class="win-nav-btns">
+            <button type="button" id="winNavBack" class="win-nav-btn" title="后退" ${!canBack ? "disabled" : ""}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg>
+            </button>
+            <button type="button" id="winNavFwd" class="win-nav-btn" title="前进" ${!canFwd ? "disabled" : ""}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3l5 5-5 5"/></svg>
+            </button>
+            <button type="button" id="winNavUp" class="win-nav-btn" title="返回目录">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10l5-5 5 5"/></svg>
+            </button>
+          </div>
+          <div class="win-address-bar">
+            <span class="win-address-icon" aria-hidden="true">${getWinAssetIcon(asset, 15)}</span>
+            <div class="crumbs">
+              <button type="button" class="crumb-btn" id="btnBackCloud">${esc(team.name)}</button>
+              ${folderParts
+                .map((seg, i) => `<span class="crumb-sep">›</span><button type="button" class="crumb-btn" data-detail-folder="${esc(folderParts.slice(0, i + 1).join("/"))}">${esc(seg)}</button>`)
+                .join("")}
+              <span class="crumb-sep">›</span>
+              <button type="button" class="crumb-btn current" disabled>${esc(asset.title)}</button>
+            </div>
+          </div>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          ${isSkill ? `<button type="button" id="btnDetailPull" class="btn ${!canWrite ? "primary" : ""} sm">${pulledLocally ? "重新拉取" : "拉取"}</button>` : ""}
-          ${!isSkill && canCheckConflicts ? `<button type="button" id="btnCheckConflicts" class="btn ghost sm" title="对比库内其他资料，排查数值或画法潜在出入">冲突检测</button>` : ""}
-          ${!isSkill && canWrite ? `<button type="button" id="btnToggleChecklist" class="btn ghost sm" title="标记后，AI 在交付成果前会自动对照此文档逐项自检">${asset.isChecklist ? "取消自检表" : "设为自检表"}</button>` : ""}
-          ${!isSkill && canWrite ? `<button type="button" id="btnDetailMove" class="btn ghost sm">移动</button>` : ""}
-          ${hasFile ? `<button type="button" id="btnDetailDlFile" class="btn ${!canWrite && !isSkill ? "primary" : ""} sm">下载原件</button>` : `<button type="button" id="btnDetailDlMd" class="btn ghost sm">下载文档</button>`}
-          <button type="button" id="btnAssetHist" class="btn ghost sm">历史</button>
-          ${canDelete ? `<button type="button" id="btnDeleteAsset" class="btn ghost sm" style="color:var(--cc-err);">删除</button>` : ""}
-          ${canWrite ? `<button type="button" id="btnIterateAsset" class="btn primary sm">编辑</button>` : ""}
+        <div class="win-cmd-bar">
+          <div class="win-cmd-group">
+            ${canWrite ? `<button type="button" id="btnIterateAsset" class="btn primary sm">编辑</button>` : ""}
+            ${isSkill ? `<button type="button" id="btnDetailPull" class="btn ${!canWrite ? "primary" : ""} sm">${pulledLocally ? "重新拉取" : "拉取"}</button>` : ""}
+            ${hasFile ? `<button type="button" id="btnDetailDlFile" class="btn ${!canWrite && !isSkill ? "primary" : ""} sm">下载原件</button>` : `<button type="button" id="btnDetailDlMd" class="win-cmd-btn">下载文档</button>`}
+            <span class="win-cmd-sep" aria-hidden="true"></span>
+            ${!isSkill && canCheckConflicts ? `<button type="button" id="btnCheckConflicts" class="win-cmd-btn" title="对比库内其他资料，排查数值或画法潜在出入">冲突检测</button>` : ""}
+            ${!isSkill && canWrite ? `<button type="button" id="btnToggleChecklist" class="win-cmd-btn ${asset.isChecklist ? "active" : ""}" title="标记后，AI 在交付成果前会自动对照此文档逐项自检">${asset.isChecklist ? "取消自检表" : "设为自检表"}</button>` : ""}
+            ${!isSkill && canWrite ? `<button type="button" id="btnDetailMove" class="win-cmd-btn">移动</button>` : ""}
+            <button type="button" id="btnAssetHist" class="win-cmd-btn">历史版本</button>
+            ${canDelete ? `<span class="win-cmd-sep" aria-hidden="true"></span><button type="button" id="btnDeleteAsset" class="win-cmd-btn danger">删除</button>` : ""}
+          </div>
+          <div class="win-cmd-group">
+            <button type="button" id="btnToggleDetailSource" class="win-cmd-btn ${state.detailSourceMode ? "active" : ""}">${state.detailSourceMode ? "排版预览" : "查看源码"}</button>
+          </div>
         </div>
-      </div>
+      `;
+      $("winNavBack")?.addEventListener("click", () => navigateHistory(-1));
+      $("winNavFwd")?.addEventListener("click", () => navigateHistory(1));
+      $("winNavUp")?.addEventListener("click", () => navigateUpFolder());
+      chrome.querySelectorAll("[data-detail-folder]").forEach((btn) => {
+        btn.onclick = () => {
+          state.currentFolder = btn.dataset.detailFolder || "";
+          state.activeView = "cloud";
+          state.detailSourceMode = false;
+          renderShell();
+        };
+      });
+    }
+    if ($("statusLeft")) {
+      $("statusLeft").textContent = `${esc(asset.folder || "根目录")}　|　v${asset.version || 1}${chunkCount ? `　|　${chunkCount} 片段已索引` : ""}　|　更新于 ${fmtDate(asset.updatedAt)}`;
+    }
+    if ($("statusRight")) $("statusRight").innerHTML = "";
 
-      <div class="surface-card article">
+    host.innerHTML = `
+      <div class="article">
         <h1>${esc(splitAssetTitleAndExt(asset).base)}${splitAssetTitleAndExt(asset).ext ? `<span class="file-ext" style="font-size:14px;margin-left:6px;">${esc(splitAssetTitleAndExt(asset).ext)}</span>` : ""}</h1>
         <div class="row-flex" style="margin-bottom:8px;">
           <span class="micro tabular">${!isSkill ? `${esc(asset.folder || "根目录")} · ` : "Skill · "}v${asset.version || 1}${chunkCount ? ` · ${chunkCount} 片段已索引` : ""}${asset.isChecklist ? " · 交付前必检清单" : ""} · 更新于 ${fmtDate(asset.updatedAt)}</span>
-          <div style="display:flex;align-items:center;gap:8px;">
-            ${asset.authorName ? `<span class="micro">${esc(asset.authorName)}</span>` : ""}
-            <button type="button" id="btnToggleDetailSource" class="btn ghost sm" style="height:22px;padding:0 8px;font-size:11px;">${state.detailSourceMode ? "预览" : "源码"}</button>
-          </div>
+          ${asset.authorName ? `<span class="micro">${esc(asset.authorName)}</span>` : ""}
         </div>
         ${asset.description ? `<div class="muted" style="margin-bottom:12px;">${esc(asset.description)}</div>` : ""}
         ${
+          asset.kind === "link" && asset.linkMeta?.url
+            ? `<div class="row-flex" style="padding:10px 12px;margin-bottom:12px;background:var(--win-bar);border:1px solid var(--cc-line-1);border-radius:6px;gap:10px;">
+                <div style="min-width:0;flex:1;">
+                  <div class="micro" style="color:var(--cc-ink-1);font-weight:500;">${esc(asset.linkMeta.provider || "外部链接")}${asset.linkMeta.extractCode ? ` · 提取码：${esc(asset.linkMeta.extractCode)}` : ""}</div>
+                  <div class="micro mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(asset.linkMeta.url)}">${esc(asset.linkMeta.url)}</div>
+                </div>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  ${asset.linkMeta.extractCode ? `<button type="button" id="btnCopyExtractCode" class="btn sm">复制提取码</button>` : ""}
+                  <button type="button" id="btnCopyLinkUrl" class="btn sm">复制链接</button>
+                  <button type="button" id="btnOpenLinkUrl" class="btn ${!canWrite ? "primary" : ""} sm">打开链接</button>
+                </div>
+              </div>`
+            : ""
+        }
+        ${
           hasFile
-            ? `<div class="row-flex" style="padding:8px 12px;margin-bottom:12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);">
+            ? `<div class="row-flex" style="padding:8px 12px;margin-bottom:12px;background:var(--win-bar);border:1px solid var(--cc-line-1);border-radius:6px;">
                 <span class="micro mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">原件 · ${esc(asset.fileMeta.fileName)} (${fmtSize(asset.fileMeta.sizeBytes)})</span>
                 <button type="button" id="btnInlineDl" class="btn sm">下载原件</button>
               </div>`
@@ -2049,7 +2510,7 @@
         }
         ${
           isSkill && pulledLocally
-            ? `<div class="row-flex" style="padding:8px 12px;margin-bottom:12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);">
+            ? `<div class="row-flex" style="padding:8px 12px;margin-bottom:12px;background:var(--win-bar);border:1px solid var(--cc-line-1);border-radius:6px;">
                 <span class="micro">已手动拉取到本机全局 Agent 目录</span>
                 <button type="button" id="btnRemoveLocalSkill" class="btn ghost sm">移除本地</button>
               </div>`
@@ -2064,7 +2525,27 @@
       </div>
     `;
 
-    $("btnBackCloud").onclick = () => { state.activeView = "cloud"; state.detailSourceMode = false; renderMainContent(); };
+    $("btnBackCloud").onclick = () => {
+      state.activeView = "cloud";
+      state.detailSourceMode = false;
+      pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: state.activeLibraryTab });
+      renderShell();
+    };
+    $("btnCopyLinkUrl")?.addEventListener("click", async () => {
+      await api.copyText(asset.linkMeta?.url || "");
+      showToast("链接已复制");
+    });
+    $("btnCopyExtractCode")?.addEventListener("click", async () => {
+      await api.copyText(asset.linkMeta?.extractCode || "");
+      showToast("提取码已复制");
+    });
+    $("btnOpenLinkUrl")?.addEventListener("click", async () => {
+      try {
+        await api.openExternal(asset.linkMeta?.url || "");
+      } catch (err) {
+        showToast(err);
+      }
+    });
     host.querySelectorAll("[data-copy-code]").forEach((btn) => {
       btn.onclick = async () => {
         const codeEl = btn.parentElement?.querySelector("code");
@@ -2253,7 +2734,7 @@
                 </div>
                 <div class="field">
                   <label class="field-label" for="stBasePath">根路径目录</label>
-                  <input id="stBasePath" type="text" value="${esc(st.basePath || "Cocollab")}" ${!isAdmin ? "disabled" : ""} />
+                  <input id="stBasePath" type="text" value="${esc(st.basePath || "QUT-ARAG")}" ${!isAdmin ? "disabled" : ""} />
                 </div>
               `
               : `
@@ -2572,7 +3053,7 @@
           await api.uninstallMcpClient({ clientId });
           await refreshMcpClients();
           renderMainContent();
-          showToast("已从该客户端配置中移除 Cocollab MCP");
+          showToast("已从该客户端配置中移除 QUT-ARAG MCP");
         } catch (err) {
           showToast(err);
         }
@@ -2970,7 +3451,11 @@
       }
     `;
 
-    $("btnBackFromMem").onclick = () => { state.activeView = "cloud"; renderMainContent(); };
+    $("btnBackFromMem").onclick = () => {
+      state.activeView = "cloud";
+      pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: state.activeLibraryTab });
+      renderShell();
+    };
     $("btnLeaveTeam")?.addEventListener("click", async () => {
       const ok = await askConfirm({
         title: `退出「${team.name}」`,
@@ -3405,6 +3890,10 @@
               ? `<div class="field">
                   <label class="field-label" for="aeUrl">链接地址</label>
                   <input id="aeUrl" type="url" value="${esc(existing.linkMeta?.url || "")}" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="aeCode">提取码（选填）</label>
+                  <input id="aeCode" type="text" value="${esc(existing.linkMeta?.extractCode || "")}" />
                 </div>`
               : ""
           }
@@ -3445,6 +3934,7 @@
             const title = body.querySelector("#aeTitle").value.trim() || existing.title;
             const content = body.querySelector("#aeContent").value;
             const url = body.querySelector("#aeUrl")?.value.trim() || "";
+            const extractCode = body.querySelector("#aeCode")?.value.trim() || "";
             try {
               await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
                 targetAssetId: existing.id,
@@ -3454,7 +3944,7 @@
                 description: existing.description || "",
                 content,
                 ...(attachedFileMeta ? { fileMeta: attachedFileMeta } : {}),
-                ...(curKind === "link" ? { linkMeta: { url } } : {}),
+                ...(curKind === "link" ? { linkMeta: { url, extractCode } } : {}),
               });
               closeModal();
               await refreshActiveTeam();
@@ -3578,6 +4068,10 @@
                   <input id="aeUrl" type="url" />
                 </div>
                 <div class="field">
+                  <label class="field-label" for="aeCode">提取码（选填）</label>
+                  <input id="aeCode" type="text" />
+                </div>
+                <div class="field">
                   <label class="field-label" for="aeContent">说明（选填）</label>
                   <input id="aeContent" type="text" />
                 </div>`
@@ -3677,16 +4171,22 @@
                 btn.disabled = true;
                 btn.textContent = "上传中…";
                 try {
+                  const existingSkill = (team.assets || []).find(
+                    (a) => a && !a.archived && isSkillAsset(a) && (a.slug === s.slug || a.title === s.title)
+                  );
                   await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
+                    ...(existingSkill ? { targetAssetId: existingSkill.id } : {}),
                     kind: "skill",
+                    slug: s.slug,
                     title: s.title,
                     description: s.description || "",
                     content: s.content,
+                    changeNote: existingSkill ? "从本机更新 Skill" : "从本机上传 Skill",
                   });
                   closeModal();
                   await refreshActiveTeam();
                   renderShell();
-                  showToast(`已上传 Skill「${s.title}」`);
+                  showToast(existingSkill ? `已更新 Skill「${s.title}」` : `已上传 Skill「${s.title}」`);
                 } catch (err) {
                   btn.disabled = false;
                   btn.textContent = "上传";
@@ -3723,6 +4223,7 @@
             foot.querySelector("#aeSave").onclick = async () => {
               const content = body.querySelector("#aeContent").value.trim();
               const url = body.querySelector("#aeUrl")?.value.trim() || "";
+              const extractCode = body.querySelector("#aeCode")?.value.trim() || "";
               if (textKind === "link") {
                 if (!url) return showToast("请填写链接地址");
               } else if (!content) {
@@ -3739,7 +4240,7 @@
                   title,
                   description: "",
                   content,
-                  ...(textKind === "link" ? { linkMeta: { url } } : {}),
+                  ...(textKind === "link" ? { linkMeta: { url, extractCode } } : {}),
                 });
                 closeModal();
                 await refreshActiveTeam();
@@ -3771,16 +4272,14 @@
       bodyHtml: `
         <div class="list-box">
           ${hist
-            .slice()
-            .reverse()
             .map(
-              (v) => `<div class="list-row">
+              (v) => `<div class="list-row" style="cursor:default;">
                 <div class="row-main">
                   <div class="row-title tabular">v${v.version} · ${esc(v.changeNote || "版本迭代")}</div>
                   <div class="row-sub tabular">${esc(v.authorName || "")} · ${fmtDate(v.createdAt)}</div>
                 </div>
                 <div class="row-right">
-                  ${isAdmin && v.version !== asset.version ? `<button type="button" class="btn sm" data-rev-ver="${v.version}">恢复此版</button>` : `<span class="micro">当前</span>`}
+                  ${v.version === asset.version ? `<span class="micro">当前</span>` : isAdmin ? `<button type="button" class="btn sm" data-rev-ver="${v.version}">恢复此版</button>` : ""}
                 </div>
               </div>`
             )
@@ -3792,11 +4291,15 @@
         foot.querySelector("#hClose").onclick = closeModal;
         body.querySelectorAll("[data-rev-ver]").forEach((btn) => {
           btn.onclick = async () => {
-            await api.apiCall(`/api/collab/teams/${team.id}/assets/${asset.id}/revert`, "POST", { targetVersion: Number(btn.dataset.revVer) });
-            closeModal();
-            await refreshActiveTeam();
-            renderMainContent();
-            showToast("已恢复到指定版本");
+            try {
+              await api.apiCall(`/api/collab/teams/${team.id}/assets/${asset.id}/revert`, "POST", { version: Number(btn.dataset.revVer) });
+              closeModal();
+              await refreshActiveTeam();
+              renderShell();
+              showToast("已恢复到指定版本");
+            } catch (err) {
+              showToast(err);
+            }
           };
         });
       },
@@ -3970,6 +4473,7 @@
                 query: c.query,
                 topK: 3,
                 includeStandard: true,
+                log: false,
               });
               const ms = Math.round(performance.now() - t0);
               totalMs += ms;
@@ -4040,6 +4544,9 @@
   $("btnMaximize").onclick = () => api.dockControl("toggle-maximize");
   $("btnMinimize").onclick = () => api.dockControl("minimize");
   $("btnHideTray").onclick = () => api.dockControl("hide-tray");
+  $("btnTabNewSpace")?.addEventListener("click", () => {
+    if (state.user) openCreateOrJoinTeamModal();
+  });
   document.querySelector(".titlebar")?.addEventListener("dblclick", (ev) => {
     if (ev.target.closest("button")) return;
     api.dockControl("toggle-maximize");
@@ -4115,6 +4622,7 @@
     row.onclick = () => {
       const nextView = row.dataset.sideView;
       state.activeView = nextView;
+      pushNavHistory({ view: nextView, folder: state.currentFolder, tab: state.activeLibraryTab });
       renderShell();
       if (nextView === "mcp") {
         const seq = ++mcpReqSeq;
@@ -4281,7 +4789,7 @@
       ev.preventDefault();
       const fp = folderRow.dataset.openFolder;
       const items = [
-        { label: "打开文件夹", action: () => { state.currentFolder = fp; state.selectMode = false; state.selectedAssetIds = []; renderMainContent(); } },
+        { label: "打开文件夹", action: () => { state.currentFolder = fp; state.selectMode = false; state.selectedAssetIds = []; pushNavHistory({ view: "cloud", folder: fp, tab: "files" }); renderShell(); } },
         ...(canWrite ? [{ label: "重命名", action: () => openRenameFolderModal(team, fp) }] : []),
         ...(canWrite
           ? [{
@@ -4317,31 +4825,36 @@
     }
   });
 
-  // Mouse Back Side-Button (button === 3) -> Go back cleanly
+  // Mouse Back/Forward Side-Buttons (3 = Back, 4 = Forward)
   document.addEventListener("mouseup", (ev) => {
-    if (ev.button !== 3 || !state.user) return;
+    if (!state.user) return;
+    if (ev.button === 4) {
+      ev.preventDefault();
+      navigateHistory(1);
+      return;
+    }
+    if (ev.button !== 3) return;
     ev.preventDefault();
     if ($("modalMask").classList.contains("open")) {
       attemptCloseModal();
-    } else if (state.activeView === "asset_detail" || state.activeView === "members") {
-      state.activeView = "cloud";
-      state.detailSourceMode = false;
-      renderMainContent();
-    } else if (state.activeView === "cloud" && state.activeLibraryTab === "files" && state.currentFolder) {
-      const parts = state.currentFolder.split("/");
-      parts.pop();
-      state.currentFolder = parts.join("/");
-      state.selectMode = false;
-      state.selectedAssetIds = [];
-      renderMainContent();
+    } else if (state.navIndex > 0) {
+      navigateHistory(-1);
+    } else {
+      navigateUpFolder();
     }
   });
 
-  // Global Keyboard Shortcuts (Ctrl+K/F, Esc, Enter confirm, Backspace up-dir, F2 rename, Delete)
+  // Global Keyboard Shortcuts (F5, Ctrl+K/F, Ctrl+A, Esc, Enter, Backspace up-dir, F2 rename, Delete)
   document.addEventListener("keydown", (ev) => {
     const modalOpen = $("modalMask").classList.contains("open");
     const tag = (document.activeElement?.tagName || "").toLowerCase();
     const inInput = tag === "input" || tag === "textarea" || tag === "select" || document.activeElement?.isContentEditable;
+
+    if (ev.key === "F5" && state.user && !modalOpen) {
+      ev.preventDefault();
+      $("btnRefreshAll")?.click();
+      return;
+    }
 
     if (ev.key === "Escape") {
       if ($("ctxMenu")?.classList.contains("open")) {
@@ -4355,7 +4868,8 @@
       if (state.activeView === "asset_detail" || state.activeView === "members") {
         state.activeView = "cloud";
         state.detailSourceMode = false;
-        renderMainContent();
+        pushNavHistory({ view: "cloud", folder: state.currentFolder, tab: state.activeLibraryTab });
+        renderShell();
         return;
       }
       if (state.activeView === "cloud" && (state.ragQuery || state.ragResult)) {
@@ -4397,15 +4911,35 @@
 
     if (inInput) return;
 
+    // Ctrl+A -> Select all files in current directory (when writable)
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a" && state.activeView === "cloud" && state.activeLibraryTab === "files" && state.activeTeamDetail?.canWrite) {
+      const { files } = getDirectFolderContents(state.activeTeamDetail, state.currentFolder, state.sortBy);
+      if (files.length) {
+        ev.preventDefault();
+        state.selectedAssetIds = files.map((f) => f.id);
+        renderMainContent();
+      }
+      return;
+    }
+
+    // Enter -> Open single selected file
+    if (ev.key === "Enter" && state.activeView === "cloud" && state.selectedAssetIds.length === 1) {
+      const aid = state.selectedAssetIds[0];
+      if (aid) {
+        ev.preventDefault();
+        saveCloudScroll();
+        state.activeAssetId = aid;
+        state.activeView = "asset_detail";
+        pushNavHistory({ view: "asset_detail", folder: state.currentFolder, tab: state.activeLibraryTab, assetId: aid });
+        renderShell();
+      }
+      return;
+    }
+
     // Backspace -> Parent directory
     if (ev.key === "Backspace" && state.activeView === "cloud" && state.activeLibraryTab === "files" && state.currentFolder) {
       ev.preventDefault();
-      const parts = state.currentFolder.split("/");
-      parts.pop();
-      state.currentFolder = parts.join("/");
-      state.selectMode = false;
-      state.selectedAssetIds = [];
-      renderMainContent();
+      navigateUpFolder();
       return;
     }
 

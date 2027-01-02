@@ -281,7 +281,7 @@ function createWindows() {
     icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
     frame: false,
     resizable: true,
-    backgroundColor: "#121213",
+    backgroundColor: "#EFF4F9",
     alwaysOnTop: Boolean(appState.pinned),
     skipTaskbar: false,
     show: false,
@@ -289,7 +289,18 @@ function createWindows() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
     },
+  });
+
+  const rendererUrlPrefix = `file://${path.join(__dirname, "..", "renderer").replace(/\\/g, "/")}`;
+  mainWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWin.webContents.on("will-navigate", (ev, targetUrl) => {
+    const norm = String(targetUrl || "").replace(/\\/g, "/");
+    if (!norm.toLowerCase().startsWith(rendererUrlPrefix.toLowerCase())) {
+      ev.preventDefault();
+    }
   });
 
   mainWin.loadFile(path.join(__dirname, "..", "renderer", "dock.html"));
@@ -596,7 +607,17 @@ function registerIpc() {
         method: "POST",
         body: { fileName, sizeBytes, sha256 },
       });
-      if (presign.mode === "webdav") {
+      if (presign.mode === "webdav_proxy") {
+        const putUrl = `${String(appState.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, "")}${presign.uploadUrl}`;
+        const putResp = await fetch(putUrl, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${appState.token}`, "Content-Type": mimeType },
+          body: buf,
+        });
+        if (!putResp.ok) {
+          throw new Error(`上传至团队 WebDAV 失败 (HTTP ${putResp.status})`);
+        }
+      } else if (presign.mode === "webdav") {
         for (const mkUrl of presign.mkcolUrls || []) {
           await fetch(mkUrl, { method: "MKCOL", headers: { Authorization: presign.authHeader } }).catch(() => {});
         }
@@ -822,6 +843,21 @@ function registerIpc() {
 
   ipcMain.handle("util:copy-text", (_ev, text) => {
     clipboard.writeText(String(text || ""));
+    return { ok: true };
+  });
+
+  ipcMain.handle("util:open-external", async (_ev, rawUrl) => {
+    const clean = String(rawUrl || "").trim();
+    let parsed;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      throw new Error("链接格式无效");
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("仅允许打开 http:// 或 https:// 安全外链");
+    }
+    await shell.openExternal(parsed.href);
     return { ok: true };
   });
 }
