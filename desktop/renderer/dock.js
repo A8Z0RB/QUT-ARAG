@@ -405,6 +405,63 @@
     }
   }
 
+  let busyCount = 0;
+  function beginBusy() {
+    busyCount++;
+    $("winBusyBar")?.classList.add("active");
+  }
+  function endBusy() {
+    busyCount = Math.max(0, busyCount - 1);
+    if (busyCount === 0) $("winBusyBar")?.classList.remove("active");
+  }
+  async function trackBusy(fn) {
+    beginBusy();
+    try {
+      return await fn();
+    } finally {
+      endBusy();
+    }
+  }
+
+  async function withBtnLoading(btn, fn, loadingText = "") {
+    if (!btn) return trackBusy(fn);
+    if (btn.dataset.busy === "1") return;
+    btn.dataset.busy = "1";
+    const prevHtml = btn.innerHTML;
+    const prevDisabled = btn.disabled;
+    const label = loadingText || btn.textContent.trim();
+    btn.disabled = true;
+    btn.classList.add("is-loading");
+    btn.innerHTML = `<span class="cc-spinner" aria-hidden="true"></span><span>${esc(label)}</span>`;
+    beginBusy();
+    try {
+      return await fn();
+    } finally {
+      endBusy();
+      if (btn.isConnected) {
+        delete btn.dataset.busy;
+        btn.classList.remove("is-loading");
+        btn.innerHTML = prevHtml;
+        btn.disabled = prevDisabled;
+      }
+    }
+  }
+
+  async function runPool(items, concurrency, worker) {
+    const list = Array.isArray(items) ? items : [];
+    const out = new Array(list.length);
+    let nextIdx = 0;
+    const workers = Array.from({ length: Math.min(Math.max(1, concurrency), list.length) }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= list.length) break;
+        out[idx] = await worker(list[idx], idx);
+      }
+    });
+    await Promise.all(workers);
+    return out;
+  }
+
   function setUploadProgress(text = "") {
     const strip = $("uploadStrip");
     if (!strip) return;
@@ -414,7 +471,7 @@
       return;
     }
     strip.style.display = "flex";
-    strip.innerHTML = `<span>${esc(text)}</span>`;
+    strip.innerHTML = `<span style="display:inline-flex;align-items:center;"><span class="cc-spinner" aria-hidden="true"></span><span>${esc(text)}</span></span>`;
   }
 
   // ---- Native-Grade Context Menu Engine ----
@@ -574,19 +631,22 @@
     if (getUserGlobalRole() !== "admin") return;
     const seq = ++rolesReqSeq;
     state.rolesLoading = true;
-    try {
-      const res = await api.apiCall("/api/collab/admin/users");
-      if (seq !== rolesReqSeq) return;
-      state.adminUsers = res.users || [];
-      state.adminRoleInvites = res.roleInvites || [];
-    } catch (err) {
-      if (seq === rolesReqSeq) showToast(err);
-    } finally {
-      if (seq === rolesReqSeq) {
-        state.rolesLoading = false;
-        if (state.activeView === "roles" && state.user) renderMainContent();
+    if (state.activeView === "roles" && state.user) renderMainContent();
+    return trackBusy(async () => {
+      try {
+        const res = await api.apiCall("/api/collab/admin/users");
+        if (seq !== rolesReqSeq) return;
+        state.adminUsers = res.users || [];
+        state.adminRoleInvites = res.roleInvites || [];
+      } catch (err) {
+        if (seq === rolesReqSeq) showToast(err);
+      } finally {
+        if (seq === rolesReqSeq) {
+          state.rolesLoading = false;
+          if (state.activeView === "roles" && state.user) renderMainContent();
+        }
       }
-    }
+    });
   }
 
   const MAP_PALETTE = ["#0067C0", "#0F7B0F", "#9D5D00", "#744DA9", "#C42B1C", "#008575"];
@@ -704,38 +764,40 @@
       state.mapLoading = true;
       if (state.activeView === "cloud" && state.activeLibraryTab === "map") renderMainContent();
     }
-    try {
-      const data = await api.apiCall(`/api/collab/teams/${tid}/rag/map`);
-      mapCache.set(tid, { data, ts: Date.now() });
-      if (seq !== mapReqSeq || state.activeTeamId !== tid) return;
-      state.mapData = data;
-    } catch (err) {
-      if (seq !== mapReqSeq) return;
-      if (!cached) state.mapData = null;
-      showToast(err);
-    } finally {
-      if (seq === mapReqSeq) {
-        state.mapLoading = false;
-        if (state.activeView === "cloud" && state.activeLibraryTab === "map") renderMainContent();
+    return trackBusy(async () => {
+      try {
+        const data = await api.apiCall(`/api/collab/teams/${tid}/rag/map`);
+        mapCache.set(tid, { data, ts: Date.now() });
+        if (seq !== mapReqSeq || state.activeTeamId !== tid) return;
+        state.mapData = data;
+      } catch (err) {
+        if (seq !== mapReqSeq) return;
+        if (!cached) state.mapData = null;
+        showToast(err);
+      } finally {
+        if (seq === mapReqSeq) {
+          state.mapLoading = false;
+          if (state.activeView === "cloud" && state.activeLibraryTab === "map") renderMainContent();
+        }
       }
-    }
+    });
   }
 
   function renderSkeletonBlock(title = "加载中…") {
     return `
-      <div class="section-bar">
-        <div style="min-width:0;">
-          <div class="skel skel-title" aria-label="${esc(title)}"></div>
-          <div class="skel skel-sub" style="margin-top:8px;"></div>
+      <div style="padding:16px 20px;">
+        <div class="loading-state" style="justify-content:flex-start;padding:0 0 12px;">
+          <span class="cc-spinner" style="border-color:var(--cc-mist);border-right-color:transparent;" aria-hidden="true"></span>
+          <span>${esc(title)}</span>
         </div>
-      </div>
-      <div class="list-box">
-        ${Array.from({ length: 5 }, (_, i) => `
-          <div class="skel-row">
-            <div class="skel skel-line" style="width:${52 - i * 5}%;"></div>
-            <div class="skel skel-meta"></div>
-          </div>
-        `).join("")}
+        <div class="list-box">
+          ${Array.from({ length: 5 }, (_, i) => `
+            <div class="skel-row">
+              <div class="skel skel-line" style="width:${52 - i * 5}%;"></div>
+              <div class="skel skel-meta"></div>
+            </div>
+          `).join("")}
+        </div>
       </div>
     `;
   }
@@ -817,33 +879,35 @@
     }
     const hasCache = teamCache.has(tid);
     if (!hasCache) state.teamLoading = true;
-    try {
-      const [teamRes, ragRes] = await Promise.all([
-        api.apiCall(`/api/collab/teams/${tid}`),
-        api.apiCall(`/api/collab/teams/${tid}/rag/status`).catch(() => null),
-      ]);
-      const detail = teamRes.team || null;
-      const ragStatus = ragRes || null;
-      if (detail) {
-        teamCache.set(tid, { detail, ragStatus, ts: Date.now() });
-        const idx = state.teams.findIndex((t) => t.id === tid);
-        if (idx >= 0) {
-          state.teams[idx] = { ...state.teams[idx], assetCount: (detail.assets || []).length, name: detail.name };
+    return trackBusy(async () => {
+      try {
+        const [teamRes, ragRes] = await Promise.all([
+          api.apiCall(`/api/collab/teams/${tid}`),
+          api.apiCall(`/api/collab/teams/${tid}/rag/status`).catch(() => null),
+        ]);
+        const detail = teamRes.team || null;
+        const ragStatus = ragRes || null;
+        if (detail) {
+          teamCache.set(tid, { detail, ragStatus, ts: Date.now() });
+          const idx = state.teams.findIndex((t) => t.id === tid);
+          if (idx >= 0) {
+            state.teams[idx] = { ...state.teams[idx], assetCount: (detail.assets || []).length, name: detail.name };
+          }
         }
+        // Drop stale response if user already switched to another space
+        if (seq !== teamReqSeq || state.activeTeamId !== tid) return;
+        state.activeTeamDetail = detail;
+        state.activeTeamRagStatus = ragStatus;
+      } catch {
+        if (seq !== teamReqSeq || state.activeTeamId !== tid) return;
+        if (!hasCache) {
+          state.activeTeamDetail = null;
+          state.activeTeamRagStatus = null;
+        }
+      } finally {
+        if (seq === teamReqSeq) state.teamLoading = false;
       }
-      // Drop stale response if user already switched to another space
-      if (seq !== teamReqSeq || state.activeTeamId !== tid) return;
-      state.activeTeamDetail = detail;
-      state.activeTeamRagStatus = ragStatus;
-    } catch {
-      if (seq !== teamReqSeq || state.activeTeamId !== tid) return;
-      if (!hasCache) {
-        state.activeTeamDetail = null;
-        state.activeTeamRagStatus = null;
-      }
-    } finally {
-      if (seq === teamReqSeq) state.teamLoading = false;
-    }
+    });
   }
 
   async function refreshPatTokens() {
@@ -903,27 +967,29 @@
     }
     state.ragLoading = true;
     renderMainContent();
-    try {
-      const kinds = state.activeLibraryTab === "skills" ? ["skill", "workflow"] : [];
-      const folder = state.activeLibraryTab === "files" && state.ragScopeCurrentFolder && state.currentFolder ? state.currentFolder : "";
-      const res = await api.apiCall(`/api/collab/teams/${tid}/rag/search`, "POST", {
-        query: q,
-        kinds,
-        folder,
-        topK: 8,
-      });
-      if (seq !== ragReqSeq || state.activeTeamId !== tid) return;
-      state.ragResult = res;
-    } catch (err) {
-      if (seq !== ragReqSeq) return;
-      state.ragResult = null;
-      showToast(err);
-    } finally {
-      if (seq === ragReqSeq) {
-        state.ragLoading = false;
-        renderMainContent();
+    return trackBusy(async () => {
+      try {
+        const kinds = state.activeLibraryTab === "skills" ? ["skill", "workflow"] : [];
+        const folder = state.activeLibraryTab === "files" && state.ragScopeCurrentFolder && state.currentFolder ? state.currentFolder : "";
+        const res = await api.apiCall(`/api/collab/teams/${tid}/rag/search`, "POST", {
+          query: q,
+          kinds,
+          folder,
+          topK: 8,
+        });
+        if (seq !== ragReqSeq || state.activeTeamId !== tid) return;
+        state.ragResult = res;
+      } catch (err) {
+        if (seq !== ragReqSeq) return;
+        state.ragResult = null;
+        showToast(err);
+      } finally {
+        if (seq === ragReqSeq) {
+          state.ragLoading = false;
+          renderMainContent();
+        }
       }
-    }
+    });
   }
 
   function applyDockUiState() {
@@ -1284,21 +1350,23 @@
 
     let okCount = 0;
     let replacedCount = 0;
+    let doneCount = 0;
     let lastErr = null;
-    for (let i = 0; i < items.length; i++) {
-      const p = items[i];
-      if (typeof onProgress === "function") onProgress(i + 1, items.length, p.fileName || p.title || "");
+    await runPool(items, 3, async (p, i) => {
       const resolvedKind = p.isSkillFile ? "skill" : !p.text && p.fileMeta ? "file" : "doc";
       const targetFolder = resolvedKind === "skill" ? "" : joinFolderPath(baseFolder, p.relFolder || "");
       if (resolvedKind === "file" && !p.fileMeta) {
         lastErr = new Error(`「${p.fileName}」无可提取文本，请先配置团队存储以保存原件`);
-        continue;
+        doneCount++;
+        return;
       }
       if (resolvedKind !== "file" && !p.text) {
         lastErr = new Error(p.parseWarning || `「${p.fileName}」未能提取到正文文本`);
-        continue;
+        doneCount++;
+        return;
       }
       const existingMatch = replaceMatches ? matchMap.get(i) : null;
+      if (typeof onProgress === "function") onProgress(doneCount + 1, items.length, p.fileName || p.title || "");
       try {
         await api.apiCall(`/api/collab/teams/${team.id}/simple-assets`, "POST", {
           ...(existingMatch ? { targetAssetId: existingMatch.id } : {}),
@@ -1314,8 +1382,13 @@
         if (existingMatch) replacedCount++;
       } catch (err) {
         lastErr = err;
+      } finally {
+        doneCount++;
+        if (typeof onProgress === "function" && doneCount < items.length) {
+          onProgress(doneCount, items.length, p.fileName || p.title || "");
+        }
       }
-    }
+    });
     return { okCount, replacedCount, lastErr };
   }
 
@@ -1360,24 +1433,26 @@
     const ids = [...new Set((assetIds || []).map(String).filter(Boolean))];
     if (!ids.length) return;
     const cleanTarget = normalizeFolderPath(targetFolder);
-    try {
-      if (ids.length === 1) {
-        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${ids[0]}`, "PATCH", { folder: cleanTarget });
-      } else {
-        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/batch`, "POST", {
-          action: "move",
-          assetIds: ids,
-          folder: cleanTarget,
-        });
+    return trackBusy(async () => {
+      try {
+        if (ids.length === 1) {
+          await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${ids[0]}`, "PATCH", { folder: cleanTarget });
+        } else {
+          await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/batch`, "POST", {
+            action: "move",
+            assetIds: ids,
+            folder: cleanTarget,
+          });
+        }
+        state.selectMode = false;
+        state.selectedAssetIds = [];
+        await refreshActiveTeam();
+        renderShell();
+        showToast(ids.length > 1 ? `已将 ${ids.length} 个文件移至「${cleanTarget || "根目录"}」` : `已移动到「${cleanTarget || "根目录"}」`);
+      } catch (err) {
+        showToast(err);
       }
-      state.selectMode = false;
-      state.selectedAssetIds = [];
-      await refreshActiveTeam();
-      renderShell();
-      showToast(ids.length > 1 ? `已将 ${ids.length} 个文件移至「${cleanTarget || "根目录"}」` : `已移动到「${cleanTarget || "根目录"}」`);
-    } catch (err) {
-      showToast(err);
-    }
+    });
   }
 
   function openRenameAssetModal(team, asset) {
@@ -1398,7 +1473,7 @@
         const inp = body.querySelector("#raName");
         setTimeout(() => { inp?.focus(); inp?.select(); }, 30);
         foot.querySelector("#raCancel").onclick = closeModal;
-        const submit = async () => {
+        const submit = () => withBtnLoading(foot.querySelector("#raSave"), async () => {
           const nextTitle = inp.value.trim();
           if (!nextTitle) return showToast("请输入文件标题");
           if (nextTitle === asset.title) return closeModal();
@@ -1411,7 +1486,7 @@
           } catch (err) {
             showToast(err);
           }
-        };
+        }, "保存中…");
         foot.querySelector("#raSave").onclick = submit;
         inp.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") submit();
@@ -1446,7 +1521,26 @@
   function renderTeamCloudView(host) {
     const team = state.activeTeamDetail;
     if (!team && state.teamLoading) {
-      host.innerHTML = renderSkeletonBlock("正在加载空间内容…");
+      const pendingSpace = state.teams.find((t) => t.id === state.activeTeamId);
+      const chrome = $("explorerTopChrome");
+      if (chrome && pendingSpace) {
+        chrome.innerHTML = `
+          <div class="win-nav-bar">
+            <div class="win-nav-btns">
+              <button type="button" class="win-nav-btn" disabled><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg></button>
+              <button type="button" class="win-nav-btn" disabled><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3l5 5-5 5"/></svg></button>
+              <button type="button" class="win-nav-btn" disabled><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10l5-5 5 5"/></svg></button>
+            </div>
+            <div class="win-address-bar">
+              <span class="win-address-icon" aria-hidden="true">${pendingSpace.isStandardLibrary ? ICON_WIN_STD : ICON_WIN_FOLDER}</span>
+              <div class="crumbs"><button type="button" class="crumb-btn current" disabled>${esc(pendingSpace.name)}</button></div>
+            </div>
+          </div>
+        `;
+      }
+      if ($("detailsPane")) $("detailsPane").style.display = "none";
+      if ($("statusLeft")) $("statusLeft").textContent = `正在加载「${pendingSpace?.name || "空间"}」…`;
+      host.innerHTML = renderSkeletonBlock(`正在加载「${pendingSpace?.name || "空间"}」…`);
       return;
     }
     if (!team) {
@@ -1515,7 +1609,7 @@
 
     const renderVectorMapHtml = () => {
       if (state.mapLoading && !state.mapData) {
-        return `<div class="vmap-card"><div class="empty-state">正在计算切片语义坐标…</div></div>`;
+        return `<div class="vmap-card"><div class="loading-state"><span class="cc-spinner cc-spinner-lg" aria-hidden="true"></span><span>正在计算切片语义坐标…</span></div></div>`;
       }
       const md = state.mapData;
       if (!md || !md.points || !md.points.length) {
@@ -1582,7 +1676,7 @@
 
     const renderRagResultsHtml = () => {
       if (state.ragLoading) {
-        return `<div class="list-box"><div class="empty-state">检索云端知识库中…</div></div>`;
+        return `<div class="list-box"><div class="loading-state"><span class="cc-spinner cc-spinner-lg" aria-hidden="true"></span><span>正在检索云端知识库…</span></div></div>`;
       }
       const res = state.ragResult;
       if (!res) return "";
@@ -1806,8 +1900,8 @@
             <input id="ragQueryInput" class="rag-input" type="text" aria-label="检索云端知识库 (Ctrl+K)" title="按 Ctrl+K 快速聚焦检索" value="${esc(state.ragQuery)}" />
             ${state.ragQuery ? `<button type="button" id="btnRagClearX" class="rag-clear-x" title="清空检索 (Esc)" aria-label="清空检索">✕</button>` : ""}
             ${isFilesTab && state.currentFolder ? `<button type="button" id="btnToggleRagScope" class="scope-pill ${state.ragScopeCurrentFolder ? "active" : ""}" title="切换检索范围：全部目录 或 仅当前目录">${state.ragScopeCurrentFolder ? "当前目录" : "全部"}</button>` : `<span class="search-mode">${ragStatus ? ragModeTag : "RAG"}</span>`}
-            <button type="button" id="btnRunRag" class="win-search-btn" title="搜索云端知识库" aria-label="检索">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <button type="button" id="btnRunRag" class="win-search-btn" title="搜索云端知识库" aria-label="检索" ${state.ragLoading ? "disabled" : ""}>
+              ${state.ragLoading ? `<span class="cc-spinner" aria-hidden="true"></span>` : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`}
             </button>
           </div>
         </div>
@@ -1817,7 +1911,7 @@
             ${canWrite ? `<button type="button" id="btnNewAsset" class="btn primary sm">+ 上传</button>` : ""}
             ${isFilesTab && !showingRag && canWrite ? `<button type="button" id="btnNewFolder" class="win-cmd-btn">新建目录</button>` : ""}
             ${isSkillsTab && !showingRag && skillAssets.length ? `<button type="button" id="btnSyncAllSkills" class="btn ${!canWrite ? "primary" : ""} sm" title="将本空间全部 Skills 一键拉取或更新到本机 Agent 目录">${syncAllLabel}</button>` : ""}
-            ${isMapTab && !showingRag ? `<button type="button" id="btnRefreshMap" class="win-cmd-btn">${state.mapLoading ? "计算中…" : "刷新地图"}</button>` : ""}
+            ${isMapTab && !showingRag ? `<button type="button" id="btnRefreshMap" class="win-cmd-btn ${state.mapLoading ? "is-loading" : ""}" ${state.mapLoading ? "disabled" : ""}>${state.mapLoading ? `<span class="cc-spinner" aria-hidden="true"></span><span>计算中…</span>` : "刷新地图"}</button>` : ""}
             ${(canWrite || (isSkillsTab && !showingRag && skillAssets.length) || (isMapTab && !showingRag)) ? `<span class="win-cmd-sep" aria-hidden="true"></span>` : ""}
             <div class="seg" role="tablist">
               <button type="button" class="seg-btn ${isFilesTab ? "active" : ""}" data-lib-tab="files">知识文件 (${nonSkillCount})</button>
@@ -1887,7 +1981,7 @@
           pushNavHistory({ view: "asset_detail", folder: state.currentFolder, assetId: targetAsset.id });
           renderShell();
         });
-        $("btnPreviewDl")?.addEventListener("click", () => handleDownloadByos(team, targetAsset));
+        $("btnPreviewDl")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, () => handleDownloadByos(team, targetAsset), "下载中…"));
       } else {
         detailsEl.innerHTML = `
           <div class="details-hero">
@@ -2060,7 +2154,7 @@
     $("btnRagInsights")?.addEventListener("click", () => openRagInsightsModal(team, canWrite));
     $("btnTeamMembers")?.addEventListener("click", () => { state.activeView = "members"; renderShell(); });
     $("btnNewAsset")?.addEventListener("click", () => openAssetEditorModal({ team, defaultTab: isFilesTab ? "file" : "skill" }));
-    $("btnSyncAllSkills")?.addEventListener("click", async () => {
+    $("btnSyncAllSkills")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, async () => {
       const batch = (skillsNeedingSync.length ? skillsNeedingSync : skillAssets).map((a) => ({
         slug: a.slug,
         title: a.title,
@@ -2077,7 +2171,7 @@
       } catch (err) {
         showToast(err);
       }
-    });
+    }, "同步中…"));
 
     $("btnNewFolder")?.addEventListener("click", () => openCreateFolderModal(team));
     $("btnToggleSort")?.addEventListener("click", () => {
@@ -2187,7 +2281,8 @@
       if (!state.selectedAssetIds.length) return;
       openMoveAssetsModal(team, [...state.selectedAssetIds], state.currentFolder);
     });
-    $("btnBatchDelete")?.addEventListener("click", async () => {
+    $("btnBatchDelete")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const ids = [...state.selectedAssetIds];
       if (!ids.length) return;
       const ok = await askConfirm({
@@ -2197,19 +2292,21 @@
         danger: true,
       });
       if (!ok) return;
-      try {
-        await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/batch`, "POST", {
-          action: "delete",
-          assetIds: ids,
-        });
-        state.selectMode = false;
-        state.selectedAssetIds = [];
-        await refreshActiveTeam();
-        renderShell();
-        showToast(`已删除 ${ids.length} 个文件`);
-      } catch (err) {
-        showToast(err);
-      }
+      await withBtnLoading(btn, async () => {
+        try {
+          await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/batch`, "POST", {
+            action: "delete",
+            assetIds: ids,
+          });
+          state.selectMode = false;
+          state.selectedAssetIds = [];
+          await refreshActiveTeam();
+          renderShell();
+          showToast(`已删除 ${ids.length} 个文件`);
+        } catch (err) {
+          showToast(err);
+        }
+      }, "删除中…");
     });
 
     // Direct drag-and-drop onto file list (supports external OS files/folders; ignores internal asset moves)
@@ -2283,20 +2380,20 @@
     });
 
     host.querySelectorAll("[data-quick-pull]").forEach((btn) => {
-      btn.onclick = async (ev) => {
+      btn.onclick = (ev) => {
         ev.stopPropagation();
         const asset = (team.assets || []).find((x) => x.id === btn.dataset.quickPull);
         if (!asset) return;
-        await handlePullSkill(asset);
+        withBtnLoading(btn, () => handlePullSkill(asset), "拉取中…");
       };
     });
 
     host.querySelectorAll("[data-quick-dl]").forEach((btn) => {
-      btn.onclick = async (ev) => {
+      btn.onclick = (ev) => {
         ev.stopPropagation();
         const asset = (team.assets || []).find((x) => x.id === btn.dataset.quickDl);
         if (!asset?.fileMeta) return;
-        await handleDownloadByos(team, asset);
+        withBtnLoading(btn, () => handleDownloadByos(team, asset), "下载中…");
       };
     });
 
@@ -2382,12 +2479,14 @@
   }
 
   async function handleDownloadByos(team, asset) {
-    try {
-      const res = await api.downloadByosFile({ teamId: team.id, fileMeta: asset.fileMeta });
-      if (!res.canceled) showToast(`已下载原件「${asset.fileMeta.fileName}」`);
-    } catch (err) {
-      showToast(err);
-    }
+    return trackBusy(async () => {
+      try {
+        const res = await api.downloadByosFile({ teamId: team.id, fileMeta: asset.fileMeta });
+        if (!res.canceled) showToast(`已下载原件「${asset.fileMeta.fileName}」`);
+      } catch (err) {
+        showToast(err);
+      }
+    });
   }
 
   // ---- VIEW 2: Asset Detail (Simple Read / Pull / Download / Iterate / History / Delete) ----
@@ -2562,7 +2661,7 @@
     });
     $("btnIterateAsset")?.addEventListener("click", () => openAssetEditorModal({ team, existing: asset }));
     $("btnAssetHist").onclick = () => openAssetHistoryModal(team, asset, isAdmin && canWrite);
-    $("btnToggleChecklist")?.addEventListener("click", async () => {
+    $("btnToggleChecklist")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, async () => {
       try {
         const nextVal = !asset.isChecklist;
         await api.apiCall(`/api/collab/teams/${team.id}/simple-assets/${asset.id}`, "PATCH", { isChecklist: nextVal });
@@ -2572,83 +2671,80 @@
       } catch (err) {
         showToast(err);
       }
-    });
+    }, "保存中…"));
     $("btnDetailMove")?.addEventListener("click", () => openMoveAssetsModal(team, [asset.id], asset.folder || ""));
-    $("btnCheckConflicts")?.addEventListener("click", async () => {
-      const btn = $("btnCheckConflicts");
+    $("btnCheckConflicts")?.addEventListener("click", (ev) => {
       const box = $("detailConflictBox");
-      if (!btn || !box) return;
-      btn.disabled = true;
-      btn.textContent = "检测中…";
-      try {
-        const res = await api.apiCall(`/api/collab/teams/${team.id}/rag/conflicts`, "POST", {
-          assetId: asset.id,
-          includeStandard: true,
-        });
-        const items = res.conflicts || [];
-        box.style.display = "block";
-        if (!items.length) {
-          box.innerHTML = `<div style="padding:10px 12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);"><span class="micro">冲突检测完成（已核对 ${res.checkedChunks || 0} 个片段）· 未发现与库内其他资料的明显冲突</span></div>`;
-        } else {
-          box.innerHTML = `
-            <div style="padding:12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);">
-              <div class="row-flex" style="margin-bottom:8px;">
-                <span class="micro tabular" style="color:var(--cc-text);font-weight:500;">发现 ${items.length} 处潜在交叉或出入</span>
-                <button type="button" id="btnCloseConflicts" class="btn ghost sm" style="height:22px;padding:0 8px;font-size:11px;">收起</button>
-              </div>
-              <div style="display:flex;flex-direction:column;gap:8px;">
-                ${items
-                  .map(
-                    (c, idx) => `
-                  <div style="padding-top:${idx ? "8px" : "0"};border-top:${idx ? "1px solid var(--cc-hair)" : "none"};">
-                    <div class="row-flex" style="gap:8px;margin-bottom:4px;">
-                      <span class="row-title" style="font-size:12px;cursor:pointer;" data-open-peer-team="${esc(c.peerTeamId)}" data-open-peer-asset="${esc(c.peerAssetId)}">${esc(c.peerTitle)}</span>
-                      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-                        <span class="micro tabular">${esc(c.peerSourceLayer === "standard_library" ? "公共标准库" : c.peerTeamName)}${c.peerFolder ? ` / ${esc(c.peerFolder)}` : ""} · v${c.peerVersion} · ${c.similarity}%</span>
-                        ${c.divergenceType === "value_diff" ? `<span class="badge warn">数值出入</span>` : ""}
+      if (!box) return;
+      withBtnLoading(ev.currentTarget, async () => {
+        try {
+          const res = await api.apiCall(`/api/collab/teams/${team.id}/rag/conflicts`, "POST", {
+            assetId: asset.id,
+            includeStandard: true,
+          });
+          const items = res.conflicts || [];
+          box.style.display = "block";
+          if (!items.length) {
+            box.innerHTML = `<div style="padding:10px 12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);"><span class="micro">冲突检测完成（已核对 ${res.checkedChunks || 0} 个片段）· 未发现与库内其他资料的明显冲突</span></div>`;
+          } else {
+            box.innerHTML = `
+              <div style="padding:12px;background:var(--cc-subtle);border-radius:var(--cc-r-sm);">
+                <div class="row-flex" style="margin-bottom:8px;">
+                  <span class="micro tabular" style="color:var(--cc-text);font-weight:500;">发现 ${items.length} 处潜在交叉或出入</span>
+                  <button type="button" id="btnCloseConflicts" class="btn ghost sm" style="height:22px;padding:0 8px;font-size:11px;">收起</button>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:8px;">
+                  ${items
+                    .map(
+                      (c, idx) => `
+                    <div style="padding-top:${idx ? "8px" : "0"};border-top:${idx ? "1px solid var(--cc-hair)" : "none"};">
+                      <div class="row-flex" style="gap:8px;margin-bottom:4px;">
+                        <span class="row-title" style="font-size:12px;cursor:pointer;" data-open-peer-team="${esc(c.peerTeamId)}" data-open-peer-asset="${esc(c.peerAssetId)}">${esc(c.peerTitle)}</span>
+                        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                          <span class="micro tabular">${esc(c.peerSourceLayer === "standard_library" ? "公共标准库" : c.peerTeamName)}${c.peerFolder ? ` / ${esc(c.peerFolder)}` : ""} · v${c.peerVersion} · ${c.similarity}%</span>
+                          ${c.divergenceType === "value_diff" ? `<span class="badge warn">数值出入</span>` : ""}
+                        </div>
                       </div>
-                    </div>
-                    ${
-                      c.divergenceType === "value_diff" && (c.targetValues?.length || c.peerValues?.length)
-                        ? `<div class="micro mono" style="margin-bottom:4px;">本条目：${esc((c.targetValues || []).join(" / ") || "—")} · 对照条目：${esc((c.peerValues || []).join(" / ") || "—")}</div>`
-                        : ""
-                    }
-                    <div class="micro" style="color:var(--cc-muted);line-height:1.5;">${esc(c.peerExcerpt)}</div>
-                  </div>`
-                  )
-                  .join("")}
+                      ${
+                        c.divergenceType === "value_diff" && (c.targetValues?.length || c.peerValues?.length)
+                          ? `<div class="micro mono" style="margin-bottom:4px;">本条目：${esc((c.targetValues || []).join(" / ") || "—")} · 对照条目：${esc((c.peerValues || []).join(" / ") || "—")}</div>`
+                          : ""
+                      }
+                      <div class="micro" style="color:var(--cc-muted);line-height:1.5;">${esc(c.peerExcerpt)}</div>
+                    </div>`
+                    )
+                    .join("")}
+                </div>
               </div>
-            </div>
-          `;
-          $("btnCloseConflicts")?.addEventListener("click", () => {
-            box.style.display = "none";
-          });
-          box.querySelectorAll("[data-open-peer-asset]").forEach((el) => {
-            el.addEventListener("click", async () => {
-              const peerTeamId = el.dataset.openPeerTeam;
-              const peerAssetId = el.dataset.openPeerAsset;
-              if (!peerAssetId) return;
-              if (peerTeamId && peerTeamId !== state.activeTeamId) {
-                state.activeTeamId = peerTeamId;
-                await api.setActiveTeam(peerTeamId);
-                await refreshActiveTeam();
-              }
-              state.activeAssetId = peerAssetId;
-              state.activeView = "asset_detail";
-              renderShell();
+            `;
+            $("btnCloseConflicts")?.addEventListener("click", () => {
+              box.style.display = "none";
             });
-          });
+            box.querySelectorAll("[data-open-peer-asset]").forEach((el) => {
+              el.addEventListener("click", async () => {
+                const peerTeamId = el.dataset.openPeerTeam;
+                const peerAssetId = el.dataset.openPeerAsset;
+                if (!peerAssetId) return;
+                if (peerTeamId && peerTeamId !== state.activeTeamId) {
+                  state.activeTeamId = peerTeamId;
+                  await api.setActiveTeam(peerTeamId);
+                  await refreshActiveTeam();
+                }
+                state.activeAssetId = peerAssetId;
+                state.activeView = "asset_detail";
+                pushNavHistory({ teamId: state.activeTeamId, view: "asset_detail", folder: state.currentFolder, tab: state.activeLibraryTab, assetId: peerAssetId });
+                renderShell();
+              });
+            });
+          }
+        } catch (err) {
+          showToast(err);
         }
-      } catch (err) {
-        showToast(err);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "冲突检测";
-      }
+      }, "检测中…");
     });
-    $("btnDetailPull")?.addEventListener("click", () => handlePullSkill(asset));
-    $("btnDetailDlFile")?.addEventListener("click", () => handleDownloadByos(team, asset));
-    $("btnInlineDl")?.addEventListener("click", () => handleDownloadByos(team, asset));
+    $("btnDetailPull")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, () => handlePullSkill(asset), "拉取中…"));
+    $("btnDetailDlFile")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, () => handleDownloadByos(team, asset), "下载中…"));
+    $("btnInlineDl")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, () => handleDownloadByos(team, asset), "下载中…"));
     $("btnDetailDlMd")?.addEventListener("click", async () => {
       const res = await api.saveMarkdown({ defaultName: `${asset.slug || asset.title}.md`, content: asset.content || "" });
       if (!res.canceled) showToast("已保存到本地");
@@ -2815,16 +2911,16 @@
         };
       });
 
-      $("btnTestStorage")?.addEventListener("click", async () => {
+      $("btnTestStorage")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, async () => {
         try {
           const res = await api.apiCall(`/api/collab/teams/${team.id}/storage/test`, "POST", collectBody());
           showToast(res.message || "存储连接测试通过");
         } catch (err) {
           showToast(err);
         }
-      });
+      }, "测试中…"));
 
-      $("btnSaveStorage")?.addEventListener("click", async () => {
+      $("btnSaveStorage")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, async () => {
         try {
           await api.apiCall(`/api/collab/teams/${team.id}/storage`, "POST", collectBody());
           await refreshActiveTeam();
@@ -2833,9 +2929,10 @@
         } catch (err) {
           showToast(err);
         }
-      });
+      }, "保存中…"));
 
-      $("btnClearStorage")?.addEventListener("click", async () => {
+      $("btnClearStorage")?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
         const ok = await askConfirm({
           title: "解绑团队自有存储",
           message: "解绑后将清除服务器保存的加密密钥（不会删除你桶里的历史文件）。",
@@ -2843,14 +2940,16 @@
           danger: true,
         });
         if (!ok) return;
-        try {
-          await api.apiCall(`/api/collab/teams/${team.id}/storage`, "DELETE");
-          await refreshActiveTeam();
-          renderShell();
-          showToast("已解绑团队存储");
-        } catch (err) {
-          showToast(err);
-        }
+        await withBtnLoading(btn, async () => {
+          try {
+            await api.apiCall(`/api/collab/teams/${team.id}/storage`, "DELETE");
+            await refreshActiveTeam();
+            renderShell();
+            showToast("已解绑团队存储");
+          } catch (err) {
+            showToast(err);
+          }
+        }, "解绑中…");
       });
     };
 
@@ -2987,7 +3086,7 @@
       }
     `;
 
-    $("btnGenPat").onclick = async () => {
+    $("btnGenPat").onclick = (ev) => withBtnLoading(ev.currentTarget, async () => {
       try {
         const created = await api.createToken(`Agent-${new Date().toISOString().slice(5, 10)}`);
         state.latestGeneratedToken = created.token;
@@ -2998,7 +3097,7 @@
       } catch (err) {
         showToast(err);
       }
-    };
+    }, "生成中…");
 
     $("btnCopyNewPat")?.addEventListener("click", async () => {
       await api.copyText(state.latestGeneratedToken);
@@ -3016,11 +3115,8 @@
     };
 
     host.querySelectorAll("[data-install-mcp]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => withBtnLoading(btn, async () => {
         const clientId = btn.dataset.installMcp;
-        btn.disabled = true;
-        const prevTxt = btn.textContent;
-        btn.textContent = "导入中…";
         try {
           const res = await api.installMcpClient({
             clientId,
@@ -3039,15 +3135,13 @@
             showToast(`已导入${ruleNote}到 ${res.label}（新开会话生效）`);
           }
         } catch (err) {
-          btn.disabled = false;
-          btn.textContent = prevTxt;
           showToast(err);
         }
-      };
+      }, "导入中…");
     });
 
     host.querySelectorAll("[data-remove-mcp]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => withBtnLoading(btn, async () => {
         const clientId = btn.dataset.removeMcp;
         try {
           await api.uninstallMcpClient({ clientId });
@@ -3057,7 +3151,7 @@
         } catch (err) {
           showToast(err);
         }
-      };
+      }, "移除中…");
     });
 
     host.querySelectorAll("[data-skill-target]").forEach((btn) => {
@@ -3119,7 +3213,7 @@
           <div class="micro tabular">管理员 ${adminCnt} · 教师 ${teacherCnt} · 学生 ${studentCnt}</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" id="btnRefreshRoles" class="btn ghost sm">${state.rolesLoading ? "加载中…" : "刷新"}</button>
+          <button type="button" id="btnRefreshRoles" class="btn ghost sm ${state.rolesLoading ? "is-loading" : ""}" ${state.rolesLoading ? "disabled" : ""}>${state.rolesLoading ? `<span class="cc-spinner" aria-hidden="true"></span><span>加载中…</span>` : "刷新"}</button>
           <button type="button" id="btnNewTeacherCode" class="btn primary sm">生成教师码</button>
         </div>
       </div>
@@ -3217,7 +3311,7 @@
         `,
         onMount: (body, foot) => {
           foot.querySelector("#tcCancel").onclick = closeModal;
-          foot.querySelector("#tcCreate").onclick = async () => {
+          foot.querySelector("#tcCreate").onclick = (ev) => withBtnLoading(ev.currentTarget, async () => {
             try {
               const res = await api.apiCall("/api/collab/admin/role-invites", "POST", {
                 label: body.querySelector("#tcLabel").value.trim(),
@@ -3235,7 +3329,7 @@
             } catch (err) {
               showToast(err);
             }
-          };
+          }, "生成中…");
         },
       });
     });
@@ -3294,7 +3388,7 @@
         const inp = body.querySelector("#redeemCodeInput");
         setTimeout(() => inp?.focus(), 30);
         foot.querySelector("#rdCancel").onclick = closeModal;
-        const submit = async () => {
+        const submit = () => withBtnLoading(foot.querySelector("#rdSubmit"), async () => {
           const code = inp.value.trim();
           if (!code) return showToast("请输入教师认证码");
           try {
@@ -3305,7 +3399,7 @@
           } catch (err) {
             showToast(err);
           }
-        };
+        }, "验证中…");
         foot.querySelector("#rdSubmit").onclick = submit;
         inp.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") submit();
@@ -3347,7 +3441,7 @@
       `,
       onMount: (body, foot) => {
         foot.querySelector("#acClose").onclick = closeModal;
-        body.querySelector("#acSaveName").onclick = async () => {
+        body.querySelector("#acSaveName").onclick = (ev) => withBtnLoading(ev.currentTarget, async () => {
           const displayName = body.querySelector("#acName").value.trim();
           if (!displayName) return showToast("请输入显示姓名");
           try {
@@ -3357,8 +3451,8 @@
           } catch (err) {
             showToast(err);
           }
-        };
-        const submitPw = async () => {
+        }, "保存中…");
+        const submitPw = () => withBtnLoading(foot.querySelector("#acSavePw"), async () => {
           const oldPassword = body.querySelector("#acOldPw").value;
           const newPassword = body.querySelector("#acNewPw").value;
           const newPassword2 = body.querySelector("#acNewPw2").value;
@@ -3371,7 +3465,7 @@
           } catch (err) {
             showToast(err);
           }
-        };
+        }, "更新中…");
         foot.querySelector("#acSavePw").onclick = submitPw;
         body.querySelector("#acNewPw2").addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") submitPw();
@@ -3565,20 +3659,24 @@
       await api.copyText(team.inviteCode);
       showToast("邀请码已复制");
     });
-    $("btnResetInvite")?.addEventListener("click", async () => {
+    $("btnResetInvite")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, async () => {
       await api.apiCall(`/api/collab/teams/${team.id}/invite-code/reset`, "POST", {});
       await refreshActiveTeam();
       renderMainContent();
       showToast("邀请码已重置");
-    });
-    $("btnCloneTeam")?.addEventListener("click", async () => {
+    }, "重置中…"));
+    $("btnCloneTeam")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const ok = await askConfirm({ title: "克隆空间", message: `将复制「${team.name}」的全部条目到一个新空间中。`, confirmLabel: "确认克隆" });
       if (!ok) return;
-      await api.apiCall(`/api/collab/teams/${team.id}/clone`, "POST", { name: `${team.name} (副本)` });
-      await loadAllData();
-      showToast("空间已克隆");
+      await withBtnLoading(btn, async () => {
+        await api.apiCall(`/api/collab/teams/${team.id}/clone`, "POST", { name: `${team.name} (副本)` });
+        await loadAllData();
+        showToast("空间已克隆");
+      }, "克隆中…");
     });
-    $("btnArchiveTeam")?.addEventListener("click", async () => {
+    $("btnArchiveTeam")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const nextArch = !team.archived;
       const ok = await askConfirm({
         title: nextArch ? "结课归档空间" : "解除归档",
@@ -3586,11 +3684,14 @@
         confirmLabel: nextArch ? "确认归档" : "恢复协作",
       });
       if (!ok) return;
-      await api.apiCall(`/api/collab/teams/${team.id}/archive`, "POST", { archived: nextArch });
-      await loadAllData();
-      showToast(nextArch ? "空间已结课归档" : "已解除归档");
+      await withBtnLoading(btn, async () => {
+        await api.apiCall(`/api/collab/teams/${team.id}/archive`, "POST", { archived: nextArch });
+        await loadAllData();
+        showToast(nextArch ? "空间已结课归档" : "已解除归档");
+      }, "处理中…");
     });
-    $("btnToggleStandard")?.addEventListener("click", async () => {
+    $("btnToggleStandard")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const nextStd = !isStandard;
       const ok = await askConfirm({
         title: nextStd ? "设为全员公共标准库" : "取消公共标准库属性",
@@ -3600,13 +3701,15 @@
         confirmLabel: nextStd ? "确认设为标准库" : "确认取消",
       });
       if (!ok) return;
-      try {
-        await api.apiCall(`/api/collab/teams/${team.id}/standard-library`, "POST", { isStandardLibrary: nextStd });
-        await loadAllData();
-        showToast(nextStd ? "已设为全员公共标准库" : "已恢复为普通设计空间");
-      } catch (err) {
-        showToast(err);
-      }
+      await withBtnLoading(btn, async () => {
+        try {
+          await api.apiCall(`/api/collab/teams/${team.id}/standard-library`, "POST", { isStandardLibrary: nextStd });
+          await loadAllData();
+          showToast(nextStd ? "已设为全员公共标准库" : "已恢复为普通设计空间");
+        } catch (err) {
+          showToast(err);
+        }
+      }, "处理中…");
     });
   }
 
@@ -3659,7 +3762,7 @@
           };
         });
         foot.querySelector("#tCancel").onclick = closeModal;
-        body.querySelector("#btnJoinTeam").onclick = async () => {
+        body.querySelector("#btnJoinTeam").onclick = (ev) => withBtnLoading(ev.currentTarget, async () => {
           const code = body.querySelector("#joinCode").value.trim();
           if (!code) return showToast("请输入邀请码");
           try {
@@ -3672,8 +3775,8 @@
           } catch (err) {
             showToast(err);
           }
-        };
-        foot.querySelector("#tCreate").onclick = async () => {
+        }, "加入中…");
+        foot.querySelector("#tCreate").onclick = (ev) => withBtnLoading(ev.currentTarget, async () => {
           const name = body.querySelector("#newTeamName").value.trim();
           const description = body.querySelector("#newTeamDesc").value.trim();
           if (!name) return showToast("请填写设计空间名称");
@@ -3692,7 +3795,7 @@
           } catch (err) {
             showToast(err);
           }
-        };
+        }, "创建中…");
       },
     });
   }
@@ -3733,7 +3836,7 @@
         const inp = body.querySelector("#nfName");
         setTimeout(() => inp?.focus(), 30);
         foot.querySelector("#nfCancel").onclick = closeModal;
-        const submit = async () => {
+        const submit = () => withBtnLoading(foot.querySelector("#nfSave"), async () => {
           const name = inp.value.trim();
           if (!name) return showToast("请输入文件夹名称");
           const fullPath = joinFolderPath(parentPath, name);
@@ -3746,7 +3849,7 @@
           } catch (err) {
             showToast(err);
           }
-        };
+        }, "创建中…");
         foot.querySelector("#nfSave").onclick = submit;
         inp.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") submit();
@@ -3775,7 +3878,7 @@
         const inp = body.querySelector("#rfName");
         setTimeout(() => { inp?.focus(); inp?.select(); }, 30);
         foot.querySelector("#rfCancel").onclick = closeModal;
-        const submit = async () => {
+        const submit = () => withBtnLoading(foot.querySelector("#rfSave"), async () => {
           const name = inp.value.trim();
           if (!name) return showToast("请输入新名称");
           const newPath = joinFolderPath(parent, name);
@@ -3791,7 +3894,7 @@
           } catch (err) {
             showToast(err);
           }
-        };
+        }, "保存中…");
         foot.querySelector("#rfSave").onclick = submit;
         inp.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") submit();
@@ -3833,7 +3936,7 @@
               renderMove();
             };
           });
-          foot.querySelector("#mvOk").onclick = async () => {
+          foot.querySelector("#mvOk").onclick = (ev) => withBtnLoading(ev.currentTarget, async () => {
             const custom = normalizeFolderPath(body.querySelector("#mvCustom").value);
             const targetFolder = custom || selectedFolder;
             try {
@@ -3855,7 +3958,7 @@
             } catch (err) {
               showToast(err);
             }
-          };
+          }, "移动中…");
         },
       });
     };
@@ -3930,7 +4033,7 @@
             }
           };
           foot.querySelector("#aeCancel").onclick = attemptCloseModal;
-          const doIterateSave = async () => {
+          const doIterateSave = () => withBtnLoading(foot.querySelector("#aeSave"), async () => {
             const title = body.querySelector("#aeTitle").value.trim() || existing.title;
             const content = body.querySelector("#aeContent").value;
             const url = body.querySelector("#aeUrl")?.value.trim() || "";
@@ -3953,7 +4056,7 @@
             } catch (err) {
               showToast(err);
             }
-          };
+          }, "保存并索引中…");
           foot.querySelector("#aeSave").onclick = doIterateSave;
           body.addEventListener("keydown", (ev) => {
             if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
@@ -4220,7 +4323,7 @@
                 renderUploadModal();
               };
             });
-            foot.querySelector("#aeSave").onclick = async () => {
+            foot.querySelector("#aeSave").onclick = (ev) => withBtnLoading(ev.currentTarget, async () => {
               const content = body.querySelector("#aeContent").value.trim();
               const url = body.querySelector("#aeUrl")?.value.trim() || "";
               const extractCode = body.querySelector("#aeCode")?.value.trim() || "";
@@ -4249,7 +4352,7 @@
               } catch (err) {
                 showToast(err);
               }
-            };
+            }, "入库索引中…");
           }
         },
       });
@@ -4259,17 +4362,29 @@
   }
 
   async function openAssetHistoryModal(team, asset, isAdmin) {
-    let hist = [];
-    try {
-      const res = await api.apiCall(`/api/collab/teams/${team.id}/assets/${asset.id}/history`);
-      hist = res.versions || [];
-    } catch (err) {
-      return showToast(err);
-    }
+    let closed = false;
     openModal({
       title: `历史版本：${asset.title}`,
       wide: true,
-      bodyHtml: `
+      bodyHtml: `<div class="loading-state"><span class="cc-spinner cc-spinner-lg" aria-hidden="true"></span><span>正在加载版本历史…</span></div>`,
+      footHtml: `<button type="button" class="btn" id="hClose">关闭</button>`,
+      onMount: (_b, foot) => {
+        foot.querySelector("#hClose").onclick = () => { closed = true; closeModal(); };
+      },
+    });
+    let hist = [];
+    try {
+      const res = await trackBusy(() => api.apiCall(`/api/collab/teams/${team.id}/assets/${asset.id}/history`));
+      hist = res.versions || [];
+    } catch (err) {
+      if (!closed) closeModal();
+      return showToast(err);
+    }
+    if (closed || !$("modalMask").classList.contains("open")) return;
+    const body = $("modalBody");
+    body.innerHTML = !hist.length
+      ? `<div class="empty-state">暂无历史版本记录。</div>`
+      : `
         <div class="list-box">
           ${hist
             .map(
@@ -4285,24 +4400,19 @@
             )
             .join("")}
         </div>
-      `,
-      footHtml: `<button type="button" class="btn" id="hClose">关闭</button>`,
-      onMount: (body, foot) => {
-        foot.querySelector("#hClose").onclick = closeModal;
-        body.querySelectorAll("[data-rev-ver]").forEach((btn) => {
-          btn.onclick = async () => {
-            try {
-              await api.apiCall(`/api/collab/teams/${team.id}/assets/${asset.id}/revert`, "POST", { version: Number(btn.dataset.revVer) });
-              closeModal();
-              await refreshActiveTeam();
-              renderShell();
-              showToast("已恢复到指定版本");
-            } catch (err) {
-              showToast(err);
-            }
-          };
-        });
-      },
+      `;
+    body.querySelectorAll("[data-rev-ver]").forEach((btn) => {
+      btn.onclick = () => withBtnLoading(btn, async () => {
+        try {
+          await api.apiCall(`/api/collab/teams/${team.id}/assets/${asset.id}/revert`, "POST", { version: Number(btn.dataset.revVer) });
+          closeModal();
+          await refreshActiveTeam();
+          renderShell();
+          showToast("已恢复到指定版本");
+        } catch (err) {
+          showToast(err);
+        }
+      }, "恢复中…");
     });
   }
 
@@ -4330,12 +4440,24 @@
   ];
 
   async function openRagInsightsModal(team, canWrite = true) {
+    let modalClosed = false;
+    openModal({
+      title: "检索日志、盲区与评测",
+      wide: true,
+      bodyHtml: `<div class="loading-state"><span class="cc-spinner cc-spinner-lg" aria-hidden="true"></span><span>正在加载检索日志与知识盲区…</span></div>`,
+      footHtml: `<button type="button" class="btn" id="riClose">关闭</button>`,
+      onMount: (_b, foot) => {
+        foot.querySelector("#riClose").onclick = () => { modalClosed = true; closeModal(); };
+      },
+    });
     let data = null;
     try {
-      data = await api.apiCall(`/api/collab/teams/${team.id}/rag/insights`);
+      data = await trackBusy(() => api.apiCall(`/api/collab/teams/${team.id}/rag/insights`));
     } catch (err) {
+      if (!modalClosed) closeModal();
       return showToast(err);
     }
+    if (modalClosed || !$("modalMask").classList.contains("open")) return;
     const st = data.status || state.activeTeamRagStatus || {};
     const zeroHits = data.zeroHitQueries || [];
     const recent = data.recentQueries || [];
@@ -4346,196 +4468,189 @@
       return "BM25";
     };
 
-    openModal({
-      title: "检索日志、盲区与评测",
-      wide: true,
-      bodyHtml: `
-        <div class="row-flex" style="margin-bottom:12px;">
-          <div class="micro tabular">
-            引擎：${st.embeddingConfigured ? `混合语义 (${esc(st.embeddingModel || "Embedding")})` : "BM25 关键词"} ·
-            向量覆盖 ${st.embeddedChunks || 0}/${st.totalChunks || 0} 片段 ·
-            累计检索 ${data.totalSearches || 0} 次
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-            ${canWrite ? `<button type="button" id="btnRunGoldenEval" class="btn sm" title="运行 20 题建筑知识库黄金检索评测">一键评测</button>` : ""}
-            ${canWrite && st.embeddingConfigured ? `<button type="button" id="btnWarmVecs" class="btn ghost sm">预热向量</button>` : ""}
-          </div>
+    const body = $("modalBody");
+    body.innerHTML = `
+      <div class="row-flex" style="margin-bottom:12px;">
+        <div class="micro tabular">
+          引擎：${st.embeddingConfigured ? `混合语义 (${esc(st.embeddingModel || "Embedding")})` : "BM25 关键词"} ·
+          向量覆盖 ${st.embeddedChunks || 0}/${st.totalChunks || 0} 片段 ·
+          累计检索 ${data.totalSearches || 0} 次
         </div>
-
-        <div id="ragEvalPanel" style="display:none;margin-bottom:16px;"></div>
-
-        <div class="section-bar" style="margin-bottom:8px;">
-          <span style="font-weight:600;font-size:13px;">知识盲区（0 命中查询）</span>
-          <span class="micro tabular">${zeroHits.length} 条</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+          ${canWrite ? `<button type="button" id="btnRunGoldenEval" class="btn sm" title="运行 20 题建筑知识库黄金检索评测">一键评测</button>` : ""}
+          ${canWrite && st.embeddingConfigured ? `<button type="button" id="btnWarmVecs" class="btn ghost sm">预热向量</button>` : ""}
         </div>
-        <div class="list-box" style="margin-bottom:16px;">
-          ${
-            !zeroHits.length
-              ? `<div class="empty-state">暂无未命中记录，知识库覆盖良好。</div>`
-              : zeroHits
-                  .map(
-                    (z) => `<div class="list-row" style="cursor:default;">
-                      <div class="row-main">
-                        <div class="row-title">${esc(z.query)}</div>
-                        <div class="row-sub tabular">搜过 ${z.count} 次 · 来源 ${z.source === "mcp" ? "外部 Agent" : "侧栏"} · ${fmtDate(z.lastAt)}</div>
-                      </div>
-                      ${canWrite ? `<button type="button" class="btn sm" data-fill-gap="${esc(z.query)}">去补充</button>` : ""}
-                    </div>`
-                  )
-                  .join("")
-          }
-        </div>
+      </div>
 
-        <div class="section-bar" style="margin-bottom:8px;">
-          <span style="font-weight:600;font-size:13px;">最近检索记录</span>
-          <span class="micro tabular">${recent.length} 条</span>
-        </div>
-        <div class="list-box">
-          ${
-            !recent.length
-              ? `<div class="empty-state">尚无检索记录。</div>`
-              : recent
-                  .map(
-                    (r) => `<div class="list-row" style="cursor:default;">
-                      <div class="row-main">
-                        <div class="row-title">${esc(r.query)}</div>
-                        <div class="row-sub tabular">${r.source === "mcp" ? "外部 Agent" : "侧栏"} · ${fmtMode(r.mode)} · ${fmtDate(r.createdAt)}</div>
-                      </div>
-                      <span class="micro tabular">${r.hitCount > 0 ? `命中 ${r.hitCount}` : "未命中"}</span>
-                    </div>`
-                  )
-                  .join("")
-          }
-        </div>
-      `,
-      footHtml: `<button type="button" class="btn" id="riClose">关闭</button>`,
-      onMount: (body, foot) => {
-        let modalClosed = false;
-        foot.querySelector("#riClose").onclick = () => { modalClosed = true; closeModal(); };
-        body.querySelector("#btnRunGoldenEval")?.addEventListener("click", async (ev) => {
-          const btn = ev.currentTarget;
-          const panel = body.querySelector("#ragEvalPanel");
-          if (!panel) return;
-          btn.disabled = true;
-          btn.textContent = "评测中…";
-          panel.style.display = "block";
-          const rows = [];
-          let posPass = 0;
-          let posTotal = 0;
-          let gapClean = 0;
-          let gapTotal = 0;
-          let totalMs = 0;
+      <div id="ragEvalPanel" style="display:none;margin-bottom:16px;"></div>
 
-          const renderEvalPanel = (done = false, curIdx = 0) => {
-            const pct = posTotal ? Math.round((posPass / posTotal) * 100) : 0;
-            const avgMs = rows.length ? Math.round(totalMs / rows.length) : 0;
-            panel.innerHTML = `
-              <div class="section-bar" style="margin-bottom:8px;">
-                <span style="font-weight:600;font-size:13px;">${done ? "20 题黄金评测结果" : `正在运行黄金评测 (${curIdx}/${GOLDEN_EVAL_CASES.length})…`}</span>
-                <span class="micro tabular">正向通过 ${posPass}/${posTotal} (${pct}%) · 盲区拦截 ${gapClean}/${gapTotal} · 均耗 ${avgMs} ms</span>
-              </div>
-              <div class="md-table-wrap" style="margin:0;max-height:260px;overflow-y:auto;">
-                <table class="md-table">
-                  <thead>
-                    <tr><th>题号</th><th>类别</th><th>Top1 命中与得分</th><th>结论</th></tr>
-                  </thead>
-                  <tbody>
-                    ${rows
-                      .map((r) => {
-                        const statusStyle =
-                          r.status === "PASS"
-                            ? "color:var(--cc-ink-1);"
-                            : r.status === "GAP_OK"
-                            ? "color:var(--cc-mist);"
-                            : "color:var(--cc-err);";
-                        const statusLabel = r.status === "PASS" ? "通过" : r.status === "GAP_OK" ? "盲区拦截" : r.status === "GAP_LEAK" ? "低分残留" : "未命中";
-                        return `<tr>
-                          <td class="mono">${esc(r.id)}</td>
-                          <td>${esc(r.group)}</td>
-                          <td>${esc(r.topLabel)}</td>
-                          <td style="${statusStyle}white-space:nowrap;">${statusLabel}</td>
-                        </tr>`;
-                      })
-                      .join("")}
-                  </tbody>
-                </table>
-              </div>
-            `;
-          };
+      <div class="section-bar" style="margin-bottom:8px;">
+        <span style="font-weight:600;font-size:13px;">知识盲区（0 命中查询）</span>
+        <span class="micro tabular">${zeroHits.length} 条</span>
+      </div>
+      <div class="list-box" style="margin-bottom:16px;">
+        ${
+          !zeroHits.length
+            ? `<div class="empty-state">暂无未命中记录，知识库覆盖良好。</div>`
+            : zeroHits
+                .map(
+                  (z) => `<div class="list-row" style="cursor:default;">
+                    <div class="row-main">
+                      <div class="row-title">${esc(z.query)}</div>
+                      <div class="row-sub tabular">搜过 ${z.count} 次 · 来源 ${z.source === "mcp" ? "外部 Agent" : "侧栏"} · ${fmtDate(z.lastAt)}</div>
+                    </div>
+                    ${canWrite ? `<button type="button" class="btn sm" data-fill-gap="${esc(z.query)}">去补充</button>` : ""}
+                  </div>`
+                )
+                .join("")
+        }
+      </div>
 
-          renderEvalPanel(false, 0);
-          for (let i = 0; i < GOLDEN_EVAL_CASES.length; i++) {
-            if (modalClosed) return;
-            const c = GOLDEN_EVAL_CASES[i];
-            const t0 = performance.now();
-            try {
-              const res = await api.apiCall(`/api/collab/teams/${team.id}/rag/search`, "POST", {
-                query: c.query,
-                topK: 3,
-                includeStandard: true,
-                log: false,
-              });
-              const ms = Math.round(performance.now() - t0);
-              totalMs += ms;
-              const hits = res.hits || [];
-              const top1 = hits[0];
-              const topText = hits.map((h) => `${h.title}\n${h.content}`).join("\n").toLowerCase();
-              if (c.expectGap) {
-                gapTotal++;
-                const clean = hits.length === 0;
-                if (clean) gapClean++;
-                rows.push({
-                  id: c.id,
-                  group: c.group,
-                  topLabel: top1 ? `${top1.title} (${top1.score}分 · ${ms}ms)` : `0 命中 · 已记入盲区 (${ms}ms)`,
-                  status: clean ? "GAP_OK" : "GAP_LEAK",
-                });
-              } else {
-                posTotal++;
-                const titleOk = hits.some((h) => String(h.title || "").includes(c.expectTitle));
-                const termsOk = (c.expectTerms || []).every((t) => topText.includes(t.toLowerCase()));
-                const ok = titleOk && termsOk;
-                if (ok) posPass++;
-                rows.push({
-                  id: c.id,
-                  group: c.group,
-                  topLabel: top1 ? `${top1.title} (${top1.score}分 · ${ms}ms)` : `0 命中 (${ms}ms)`,
-                  status: ok ? "PASS" : "FAIL",
-                });
-              }
-            } catch (err) {
-              rows.push({ id: c.id, group: c.group, topLabel: cleanErr(err), status: "FAIL" });
-            }
-            renderEvalPanel(false, i + 1);
-          }
-          renderEvalPanel(true, GOLDEN_EVAL_CASES.length);
-          btn.disabled = false;
-          btn.textContent = "重新评测";
-          mapCache.delete(team.id);
-        });
-        body.querySelector("#btnWarmVecs")?.addEventListener("click", async (ev) => {
-          const btn = ev.currentTarget;
-          btn.disabled = true;
-          btn.textContent = "计算中…";
+      <div class="section-bar" style="margin-bottom:8px;">
+        <span style="font-weight:600;font-size:13px;">最近检索记录</span>
+        <span class="micro tabular">${recent.length} 条</span>
+      </div>
+      <div class="list-box">
+        ${
+          !recent.length
+            ? `<div class="empty-state">尚无检索记录。</div>`
+            : recent
+                .map(
+                  (r) => `<div class="list-row" style="cursor:default;">
+                    <div class="row-main">
+                      <div class="row-title">${esc(r.query)}</div>
+                      <div class="row-sub tabular">${r.source === "mcp" ? "外部 Agent" : "侧栏"} · ${fmtMode(r.mode)} · ${fmtDate(r.createdAt)}</div>
+                    </div>
+                    <span class="micro tabular">${r.hitCount > 0 ? `命中 ${r.hitCount}` : "未命中"}</span>
+                  </div>`
+                )
+                .join("")
+        }
+      </div>
+    `;
+
+    body.querySelector("#btnRunGoldenEval")?.addEventListener("click", (ev) => {
+      const btn = ev.currentTarget;
+      const panel = body.querySelector("#ragEvalPanel");
+      if (!panel) return;
+      withBtnLoading(btn, async () => {
+        panel.style.display = "block";
+        const rows = new Array(GOLDEN_EVAL_CASES.length).fill(null);
+        let completed = 0;
+        let posPass = 0;
+        let posTotal = 0;
+        let gapClean = 0;
+        let gapTotal = 0;
+        let totalMs = 0;
+
+        const renderEvalPanel = (done = false) => {
+          const validRows = rows.filter(Boolean);
+          const pct = posTotal ? Math.round((posPass / posTotal) * 100) : 0;
+          const avgMs = validRows.length ? Math.round(totalMs / validRows.length) : 0;
+          panel.innerHTML = `
+            <div class="section-bar" style="margin-bottom:8px;">
+              <span style="font-weight:600;font-size:13px;display:inline-flex;align-items:center;gap:6px;">
+                ${!done ? `<span class="cc-spinner" style="border-color:var(--cc-mist);border-right-color:transparent;" aria-hidden="true"></span>` : ""}
+                <span>${done ? "20 题黄金评测结果" : `正在并发评测 (${completed}/${GOLDEN_EVAL_CASES.length})…`}</span>
+              </span>
+              <span class="micro tabular">正向通过 ${posPass}/${posTotal} (${pct}%) · 盲区拦截 ${gapClean}/${gapTotal} · 均耗 ${avgMs} ms</span>
+            </div>
+            <div class="md-table-wrap" style="margin:0;max-height:260px;overflow-y:auto;">
+              <table class="md-table">
+                <thead>
+                  <tr><th>题号</th><th>类别</th><th>Top1 命中与得分</th><th>结论</th></tr>
+                </thead>
+                <tbody>
+                  ${validRows
+                    .map((r) => {
+                      const statusStyle =
+                        r.status === "PASS"
+                          ? "color:var(--cc-ink-1);"
+                          : r.status === "GAP_OK"
+                          ? "color:var(--cc-mist);"
+                          : "color:var(--cc-err);";
+                      const statusLabel = r.status === "PASS" ? "通过" : r.status === "GAP_OK" ? "盲区拦截" : r.status === "GAP_LEAK" ? "低分残留" : "未命中";
+                      return `<tr>
+                        <td class="mono">${esc(r.id)}</td>
+                        <td>${esc(r.group)}</td>
+                        <td>${esc(r.topLabel)}</td>
+                        <td style="${statusStyle}white-space:nowrap;">${statusLabel}</td>
+                      </tr>`;
+                    })
+                    .join("")}
+                </tbody>
+              </table>
+            </div>
+          `;
+        };
+
+        renderEvalPanel(false);
+        await runPool(GOLDEN_EVAL_CASES, 4, async (c, i) => {
+          if (modalClosed) return;
+          const t0 = performance.now();
           try {
-            const updated = await api.apiCall(`/api/collab/teams/${team.id}/rag/reindex`, "POST", {});
-            state.activeTeamRagStatus = updated;
-            showToast(`向量已同步（${updated.embeddedChunks}/${updated.totalChunks} 片段）`);
-            openRagInsightsModal(team, canWrite);
+            const res = await api.apiCall(`/api/collab/teams/${team.id}/rag/search`, "POST", {
+              query: c.query,
+              topK: 3,
+              includeStandard: true,
+              log: false,
+            });
+            const ms = Math.round(performance.now() - t0);
+            totalMs += ms;
+            const hits = res.hits || [];
+            const top1 = hits[0];
+            const topText = hits.map((h) => `${h.title}\n${h.content}`).join("\n").toLowerCase();
+            if (c.expectGap) {
+              gapTotal++;
+              const clean = hits.length === 0;
+              if (clean) gapClean++;
+              rows[i] = {
+                id: c.id,
+                group: c.group,
+                topLabel: top1 ? `${top1.title} (${top1.score}分 · ${ms}ms)` : `0 命中 (${ms}ms)`,
+                status: clean ? "GAP_OK" : "GAP_LEAK",
+              };
+            } else {
+              posTotal++;
+              const titleOk = hits.some((h) => String(h.title || "").includes(c.expectTitle));
+              const termsOk = (c.expectTerms || []).every((t) => topText.includes(t.toLowerCase()));
+              const ok = titleOk && termsOk;
+              if (ok) posPass++;
+              rows[i] = {
+                id: c.id,
+                group: c.group,
+                topLabel: top1 ? `${top1.title} (${top1.score}分 · ${ms}ms)` : `0 命中 (${ms}ms)`,
+                status: ok ? "PASS" : "FAIL",
+              };
+            }
           } catch (err) {
-            btn.disabled = false;
-            btn.textContent = "预热向量";
-            showToast(err);
+            rows[i] = { id: c.id, group: c.group, topLabel: cleanErr(err), status: "FAIL" };
           }
+          completed++;
+          if (!modalClosed) renderEvalPanel(false);
         });
-        body.querySelectorAll("[data-fill-gap]").forEach((btn) => {
-          btn.onclick = () => {
-            const topic = btn.dataset.fillGap;
-            closeModal();
-            openAssetEditorModal({ team, existing: { kind: "doc", title: topic, description: "", content: "" } });
-          };
-        });
-      },
+        if (!modalClosed) renderEvalPanel(true);
+        mapCache.delete(team.id);
+      }, "评测中…");
+    });
+
+    body.querySelector("#btnWarmVecs")?.addEventListener("click", (ev) => withBtnLoading(ev.currentTarget, async () => {
+      try {
+        const updated = await api.apiCall(`/api/collab/teams/${team.id}/rag/reindex`, "POST", {});
+        state.activeTeamRagStatus = updated;
+        showToast(`向量已同步（${updated.embeddedChunks}/${updated.totalChunks} 片段）`);
+        openRagInsightsModal(team, canWrite);
+      } catch (err) {
+        showToast(err);
+      }
+    }, "计算中…"));
+
+    body.querySelectorAll("[data-fill-gap]").forEach((btn) => {
+      btn.onclick = () => {
+        const topic = btn.dataset.fillGap;
+        closeModal();
+        openAssetEditorModal({ team, existing: { kind: "doc", title: topic, description: "", content: "" } });
+      };
     });
   }
 
@@ -4598,7 +4713,7 @@
 
   $("tabLogin").onclick = () => { state.authMode = "login"; renderAuth(); };
   $("tabRegister").onclick = () => { state.authMode = "register"; renderAuth(); };
-  $("btnAuthSubmit").onclick = async () => {
+  $("btnAuthSubmit").onclick = (ev) => withBtnLoading(ev.currentTarget, async () => {
     $("authErr").textContent = "";
     const username = $("authUser").value.trim();
     const password = $("authPass").value;
@@ -4616,7 +4731,7 @@
     } catch (err) {
       $("authErr").textContent = cleanErr(err);
     }
-  };
+  }, state.authMode === "register" ? "创建中…" : "登录中…");
 
   document.querySelectorAll(".sidebar [data-side-view]").forEach((row) => {
     row.onclick = () => {
@@ -4970,7 +5085,7 @@
     state.refreshingAll = true;
     const btn = $("btnRefreshAll");
     btn?.classList.add("is-spinning");
-    Promise.all([refreshActiveTeam(), refreshPatTokens(), refreshLocalSkills(), refreshMcpClients()])
+    trackBusy(() => Promise.all([refreshActiveTeam(), refreshPatTokens(), refreshLocalSkills(), refreshMcpClients()]))
       .then(() => {
         if (state.user) renderShell();
         showToast("已刷新");

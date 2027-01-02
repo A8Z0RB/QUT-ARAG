@@ -4,7 +4,9 @@
  * Never overwrites unrelated MCP servers; validates existing JSON before editing; writes atomically.
  */
 
-const { execFileSync, spawn } = require("node:child_process");
+const { execFile, execFileSync, spawn } = require("node:child_process");
+const { promisify } = require("node:util");
+const execFileAsync = promisify(execFile);
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -478,6 +480,109 @@ function restartMcpClient({ clientId, dryRun = false } = {}) {
   return { ok: true, clientId, label: client.label, restarted: false, launched: false };
 }
 
+async function restartMcpClientAsync({ clientId, dryRun = false } = {}) {
+  const client = getClientCatalog().find((c) => c.id === clientId);
+  if (!client) throw new Error(`不支持的客户端：${clientId}`);
+
+  if (dryRun || process.env.TEAMSYNC_HEADLESS_TEST) {
+    return { ok: true, clientId: client.id, label: client.label, restarted: true, launched: true, mocked: true };
+  }
+
+  if (process.platform === "darwin") {
+    const appName = getMacClientAppName(clientId);
+    if (!appName) return { ok: true, clientId, label: client.label, restarted: false, launched: false };
+    try { await execFileAsync("osascript", ["-e", `tell application "${appName}" to quit`], { timeout: 4000 }); } catch {}
+    await new Promise((r) => setTimeout(r, 800));
+    try {
+      const child = spawn("open", ["-a", appName], { detached: true, stdio: "ignore" });
+      child.unref();
+      return { ok: true, clientId, label: client.label, restarted: true, launched: true };
+    } catch {
+      return { ok: true, clientId, label: client.label, restarted: false, launched: false };
+    }
+  }
+
+  if (process.platform !== "win32") {
+    return { ok: true, clientId, label: client.label, restarted: false, launched: false };
+  }
+
+  const spec = getWindowsClientLaunchSpec(clientId);
+  if (!spec) return { ok: true, clientId, label: client.label, restarted: false, launched: false };
+
+  const namesJson = JSON.stringify(spec.processNames);
+  const psInspect = `
+    $names = '${namesJson.replace(/'/g, "''")}' | ConvertFrom-Json
+    $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.ProcessName }
+    $paths = @($procs | Where-Object { $_.Path } | Select-Object -ExpandProperty Path -Unique)
+    $startId = ''
+    ${spec.appNameMatch ? `$sa = Get-StartApps -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '${spec.appNameMatch}' } | Select-Object -First 1; if ($sa) { $startId = $sa.AppID }` : ""}
+    ${spec.appxPackageName ? `if (-not $startId) { $pkg = Get-AppxPackage -Name '${spec.appxPackageName}' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($pkg) { $startId = $pkg.PackageFamilyName + '!App' } }` : ""}
+    [PSCustomObject]@{ running = ($procs.Count -gt 0); paths = $paths; startId = $startId } | ConvertTo-Json -Compress
+  `;
+
+  let info = { running: false, paths: [], startId: "" };
+  try {
+    const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psInspect], {
+      encoding: "utf8",
+      timeout: 8000,
+      windowsHide: true,
+    });
+    const out = String(stdout || "").trim();
+    if (out) {
+      const parsed = JSON.parse(out);
+      info.running = Boolean(parsed.running);
+      info.paths = Array.isArray(parsed.paths) ? parsed.paths : parsed.paths ? [parsed.paths] : [];
+      info.startId = String(parsed.startId || "");
+    }
+  } catch {}
+
+  const runningGuiExe = info.paths.find(
+    (p) => p && fs.existsSync(p) && !/\\WindowsApps\\/i.test(p) && !/sandbox|helper|crashpad/i.test(path.basename(p))
+  );
+  const fallbackExe = (spec.exeCandidates || []).find((p) => p && fs.existsSync(p));
+  const launchExe = runningGuiExe || fallbackExe || "";
+  const launchAppId = info.startId || spec.startAppId || "";
+
+  if (info.running) {
+    const psStop = `
+      $names = '${namesJson.replace(/'/g, "''")}' | ConvertFrom-Json
+      $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.ProcessName }
+      foreach ($p in $procs) { try { $null = $p.CloseMainWindow() } catch {} }
+      Start-Sleep -Milliseconds 650
+      Get-Process -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.ProcessName } | Stop-Process -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 400
+    `;
+    try {
+      await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psStop], {
+        timeout: 8000,
+        windowsHide: true,
+      });
+    } catch {}
+  }
+
+  if (launchExe) {
+    try {
+      const child = spawn(launchExe, [], { detached: true, stdio: "ignore", windowsHide: false });
+      child.unref();
+      return { ok: true, clientId, label: client.label, restarted: info.running, launched: true, method: "exe" };
+    } catch {}
+  }
+
+  if (launchAppId && (info.running || info.startId)) {
+    try {
+      const child = spawn("explorer.exe", [`shell:AppsFolder\\${launchAppId}`], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: false,
+      });
+      child.unref();
+      return { ok: true, clientId, label: client.label, restarted: info.running, launched: true, method: "appx" };
+    } catch {}
+  }
+
+  return { ok: true, clientId, label: client.label, restarted: false, launched: false };
+}
+
 module.exports = {
   SEAMLESS_GLOBAL_TRIGGER_RULE,
   RULE_FENCE_START,
@@ -487,6 +592,7 @@ module.exports = {
   installMcpToClient,
   uninstallMcpFromClient,
   restartMcpClient,
+  restartMcpClientAsync,
   upsertFencedRule,
   removeFencedRule,
   upsertCodexToml,

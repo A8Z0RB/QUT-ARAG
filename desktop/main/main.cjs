@@ -569,7 +569,7 @@ function registerIpc() {
     let restartResult = { restarted: false, launched: false };
     if (autoRestart) {
       try {
-        restartResult = mcpInstaller.restartMcpClient({ clientId });
+        restartResult = await mcpInstaller.restartMcpClientAsync({ clientId });
       } catch {}
     }
     return {
@@ -581,8 +581,8 @@ function registerIpc() {
     };
   });
 
-  ipcMain.handle("mcp:restart-client", (_ev, { clientId }) => {
-    return mcpInstaller.restartMcpClient({ clientId });
+  ipcMain.handle("mcp:restart-client", async (_ev, { clientId }) => {
+    return mcpInstaller.restartMcpClientAsync({ clientId });
   });
 
   ipcMain.handle("mcp:uninstall-client", (_ev, { clientId }) => {
@@ -592,10 +592,25 @@ function registerIpc() {
   // ---- Generic Team / Asset / Storage / RAG API proxy ----
   ipcMain.handle("api:call", (_ev, { path: p, method = "GET", body }) => apiRequest(normalizeCollabPath(p), { method, body }));
 
+  async function runWithConcurrency(items, limit, worker) {
+    const list = Array.isArray(items) ? items : [];
+    const results = new Array(list.length);
+    let nextIdx = 0;
+    const workers = Array.from({ length: Math.min(Math.max(1, limit), list.length) }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= list.length) break;
+        results[idx] = await worker(list[idx], idx);
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
   async function prepareLocalFilePath({ fp, teamId, hasStorage = false }) {
     const fileName = path.basename(fp);
     const ext = path.extname(fileName).toLowerCase();
-    const buf = fs.readFileSync(fp);
+    const buf = await fs.promises.readFile(fp);
     const sizeBytes = buf.length;
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
     const mimeType = guessMimeType(fileName);
@@ -769,11 +784,10 @@ function registerIpc() {
       const item = await prepareLocalFilePath({ fp: res.filePaths[0], teamId, hasStorage });
       return { ...item, relFolder: "" };
     }
-    const items = [];
-    for (const fp of res.filePaths.slice(0, MAX_BATCH_UPLOAD_FILES)) {
+    const items = await runWithConcurrency(res.filePaths.slice(0, MAX_BATCH_UPLOAD_FILES), 3, async (fp) => {
       const item = await prepareLocalFilePath({ fp, teamId, hasStorage });
-      items.push({ ...item, relFolder: "" });
-    }
+      return { ...item, relFolder: "" };
+    });
     return items;
   });
 
@@ -784,22 +798,18 @@ function registerIpc() {
     });
     if (res.canceled || !res.filePaths?.length) return null;
     const entries = collectPathsWithFolders([res.filePaths[0]], MAX_BATCH_UPLOAD_FILES);
-    const items = [];
-    for (const entry of entries) {
+    return runWithConcurrency(entries, 3, async (entry) => {
       const item = await prepareLocalFilePath({ fp: entry.fp, teamId, hasStorage });
-      items.push({ ...item, relFolder: entry.relFolder });
-    }
-    return items;
+      return { ...item, relFolder: entry.relFolder };
+    });
   });
 
   ipcMain.handle("file:prepare-paths", async (_ev, { filePaths = [], teamId, hasStorage = false } = {}) => {
     const entries = collectPathsWithFolders(filePaths, MAX_BATCH_UPLOAD_FILES);
-    const items = [];
-    for (const entry of entries) {
+    return runWithConcurrency(entries, 3, async (entry) => {
       const item = await prepareLocalFilePath({ fp: entry.fp, teamId, hasStorage });
-      items.push({ ...item, relFolder: entry.relFolder });
-    }
-    return items;
+      return { ...item, relFolder: entry.relFolder };
+    });
   });
 
   ipcMain.handle("file:download-byos", async (_ev, { teamId, fileMeta }) => {
@@ -824,7 +834,7 @@ function registerIpc() {
     const resp = await fetch(downloadUrl, { headers });
     if (!resp.ok) throw new Error(`下载原件失败 (HTTP ${resp.status})`);
     const buf = Buffer.from(await resp.arrayBuffer());
-    fs.writeFileSync(saveRes.filePath, buf);
+    await fs.promises.writeFile(saveRes.filePath, buf);
     shell.showItemInFolder(saveRes.filePath);
     return { ok: true, filePath: saveRes.filePath };
   });
