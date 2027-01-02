@@ -44,15 +44,19 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
 
 function sendJson(res, status, payload) {
   if (res.writableEnded) return;
-  res.writeHead(status, {
+  const corsOrigin = String(process.env.CORS_ORIGIN || "").trim();
+  const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name",
-  });
+  };
+  if (corsOrigin) {
+    headers["Access-Control-Allow-Origin"] = corsOrigin;
+    headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+    headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-File-Name";
+  }
+  res.writeHead(status, headers);
   res.end(JSON.stringify(payload));
 }
 
@@ -102,34 +106,57 @@ export function createQutAragServer({
     dataDir,
     collabService: spaceService,
     readJsonBody,
+    isUserActive: (uid) => authService.isUserActive(uid),
     vlmConfig,
     normalizeConfig,
     fetchImpl,
   });
 
-  // Lightweight sliding-window rate limiter for auth endpoints
+  // Lightweight sliding-window rate limiter for auth endpoints (per IP + per account)
   const rateBuckets = new Map();
-  function checkRateLimit(ip, maxHits = 30, windowMs = 60_000) {
+  function checkRateLimit(key, maxHits = 30, windowMs = 60_000) {
     const now = Date.now();
-    const prev = (rateBuckets.get(ip) || []).filter((t) => t > now - windowMs);
+    const prev = (rateBuckets.get(key) || []).filter((t) => t > now - windowMs);
     if (prev.length >= maxHits) {
-      rateBuckets.set(ip, prev);
+      rateBuckets.set(key, prev);
       return false;
     }
     prev.push(now);
-    rateBuckets.set(ip, prev);
-    if (rateBuckets.size > 2000) rateBuckets.clear();
+    rateBuckets.set(key, prev);
+    if (rateBuckets.size > 2000) {
+      for (const [k, hits] of rateBuckets) {
+        const fresh = hits.filter((t) => t > now - 300_000);
+        if (!fresh.length) rateBuckets.delete(k);
+        else rateBuckets.set(k, fresh);
+      }
+    }
     return true;
+  }
+
+  function resolveClientIp(req) {
+    const remote = String(req.socket?.remoteAddress || "local");
+    const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+    if (isLoopback) {
+      const xff = String(req.headers["x-forwarded-for"] || "").trim();
+      if (xff) {
+        const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
+        if (parts.length) return parts[parts.length - 1];
+      }
+      const xri = String(req.headers["x-real-ip"] || "").trim();
+      if (xri) return xri;
+    }
+    return remote;
   }
 
   const server = http.createServer(async (req, res) => {
     try {
       if (req.method === "OPTIONS") {
-        res.writeHead(204, {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+        const corsOrigin = String(process.env.CORS_ORIGIN || "").trim();
+        res.writeHead(204, corsOrigin ? {
+          "Access-Control-Allow-Origin": corsOrigin,
+          "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
           "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name",
-        });
+        } : {});
         res.end();
         return;
       }
@@ -148,12 +175,16 @@ export function createQutAragServer({
       }
 
       if (method === "POST" && (pathname === "/api/auth/login" || pathname === "/api/auth/register")) {
-        const ip = String(req.headers["x-real-ip"] || req.socket?.remoteAddress || "local");
-        if (!checkRateLimit(ip, 30, 60_000)) {
+        const ip = resolveClientIp(req);
+        if (!checkRateLimit(`ip:${ip}`, 30, 60_000)) {
           return sendJson(res, 429, { ok: false, error: { code: "RATE_LIMITED", message: "请求过于频繁，请稍后再试" } });
         }
         const body = await readJsonBody(req).catch(() => null);
         if (!body) return sendJson(res, 400, { ok: false, error: { code: "INVALID_JSON", message: "请求格式不正确" } });
+        const userKey = String(body.username || "").trim().toLowerCase().slice(0, 48);
+        if (pathname.endsWith("/login") && userKey && !checkRateLimit(`acct:${userKey}`, 20, 300_000)) {
+          return sendJson(res, 429, { ok: false, error: { code: "RATE_LIMITED", message: "该账号登录尝试过多，请 5 分钟后再试" } });
+        }
         const result = pathname.endsWith("/register") ? authService.register(body) : authService.login(body);
         if (!result.ok) {
           return sendJson(res, result.status || 400, { ok: false, error: { code: result.code, message: result.error } });

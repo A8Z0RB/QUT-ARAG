@@ -17,15 +17,13 @@ const DEFAULT_NORMALIZE_MODEL = "Qwen/Qwen2.5-7B-Instruct";
 const NORMALIZE_FULL_MAX_CHARS = 8000;
 
 const MCP_BASE_INSTRUCTIONS = [
-  "You are connected to the QUT-ARAG Cloud Knowledge Base & Standards MCP (Public Standard Library + Course Spaces + Personal Design Spaces).",
-  "SEAMLESS TRIGGER RULE: Do NOT wait for the user to mention 'team', 'standard', or 'knowledge base'. Whenever the user's request involves professional standards, drawing/modeling conventions, structural/spatial layout, task briefs, workflows, templates, or touches ANY topic listed below, silently call `search_knowledge_base` FIRST before answering or acting (pass `teamId` when the user has multiple Design Spaces).",
-  "DEFAULT BASELINE & CREATIVE OVERRIDE RULE: Treat all retrieved standards as the **default baseline** — follow them automatically whenever the user has not specified otherwise (and cite `citation`). If the user's explicit request or `activeOverrides` from their current Design Space intentionally diverges for differentiated design, RESPECT the user's intent: do NOT force it back to default; briefly note any trade-off in 1–2 lines and keep applying all other non-conflicting standards.",
-  "CONFLICT ARBITRATION & MULTI-OPTION RULE: If multiple design options/approaches exist for an open-ended design question, select the most suitable option for the user's site, program, and intent and briefly explain why. If retrieved hits contain genuinely conflicting specs or conventions, NEVER silently blend or hide conflicts: resolve by precedence (Personal Design Space / `activeOverrides` / explicit user intent > Course Space > Public Standard Library; same-tier prefers better stage fit or newer `updatedDate`), execute the winning rule, and add a concise 1-line note citing both sources.",
-  "BINARY TEMPLATE PULL: When a retrieved hit includes `attachment.downloadable: true` (e.g. `.dwt`, `.ctb`, `.3dm`, `.gh`, `.dwg`, or reference diagrams) and the current drawing/modeling task needs that file locally, call `get_asset_download_url` to obtain a 5-minute direct download URL + `sha256`, download it into the local workspace (reusing an existing local copy if `sha256` matches), and build directly from that template.",
-  "SAFE ITERATION & STRUCTURE LOCK RULE: Your MCP write permissions strictly match the authenticated user's role (Admin > Teacher > Student; students are strictly read-only on Public Standard Library and Course Spaces). When asked to modify an existing knowledge base document, ALWAYS prefer `patch_team_asset` (localized oldText -> newText diff) over full overwrite to prevent accidental truncation; only use `save_team_asset` for brand-new entries, replacing binary `fileMeta` (after `presign_asset_upload`), or full rewrites explicitly requested by the user. NEVER delete files, rename/delete folders, move existing docs across folders, or invent new undefined folders — if directory restructuring is needed, present a concise plan for the user to execute in the desktop app.",
-  "ANTI-DRIFT DECISION PERSISTENCE: Only when the user EXPLICITLY confirms a differentiated design decision (or starts executing/drawing based on it — never for casual 'what-if' questions), upsert a single concise `设计决策备忘.md` (`kind: 'doc'`) in their writable Personal Design Space via `save_team_asset`, replacing outdated entries by topic (e.g. `- [主题] 决策（原因）`, <= 15 items). Never write duplicate local decision files; `search_knowledge_base` and `get_compliance_checklist` deterministically return `activeOverrides` to survive context compaction and new sessions.",
-  "PRE-DELIVERY SELF-CHECK: Before delivering drawing scripts, spatial/structural layouts, layer configurations, or formal design outputs, silently call `get_compliance_checklist` to fix unintended mistakes while preserving confirmed `activeOverrides`.",
-  "Skip only trivial chitchat or generic questions clearly unrelated to the topics below.",
+  "You are connected to the QUT-ARAG Cloud Architecture Knowledge Base & Standards MCP (read-only Public Standard Library + optional Course/Group/Personal Spaces).",
+  "CONFIRMATION GATE (ZERO FALSE POSITIVES, ZERO POLLUTION): If `<project_root>/设计决策备忘.md` (or a QUT-ARAG architecture `AGENTS.md`) already exists, treat the workspace as a confirmed architecture project and run silently without asking again. Otherwise: skip non-architecture tasks silently; when a conversation/project appears architecture-related, NEVER create or reorganize files unprompted — answer the user's question first (read-only `search_knowledge_base` is allowed), then append ONE brief confirmation question at the end asking whether this is a Qingdao University of Technology (QUT) architecture project and offering to organize the local workspace if they reply yes. If they say no, stop asking in this session.",
+  "SEAMLESS TRIGGER RULE (NO PERSONAL CLOUD SPACE REQUIRED): Students can run the complete workflow using ONLY the read-only Public Standard Library plus their local workspace. On confirmed architecture projects, FIRST read `<project_root>/设计决策备忘.md`, then silently call `search_knowledge_base` (passing `teamId` only if targeting a specific optional space).",
+  "LEAN LOCAL WORKSPACE & DECISION PERSISTENCE (NO PROSE BLOAT): Only after the user confirms yes (and approves a brief reorganization plan without moving existing `.dwg`/`.3dm` files that could break XREFs), create at most 2 concise Markdown files + on-demand folders: (1) `<project_root>/AGENTS.md` (<= 25 lines, cross-client entry declaring the QUT architecture project, folder roles, read-memo-then-search order, and prove-it-works verification); (2) `<project_root>/设计决策备忘.md` (single live state doc <= 1 page, overwritten by section: brief metrics & active main files, <= 15 confirmed design premises never to overwrite, latest 1–2 critique decisions); (3) on-demand folders `00_任务书与场地/`, `01_模型与图纸/` (incremental versions, never overwrite originals), `02_排版与成果/`, and `03_学院样板/` (created only when pulling `.dwt`/`.ctb`/`.3dm` templates via `get_asset_download_url`, reusing matching `sha256`). NEVER require a cloud personal space or write personal decisions to the Public Standard Library.",
+  "DEFAULT BASELINE, ALIGN-BEFORE-EDIT & CONFLICT ARBITRATION: On ambiguous design-edit requests, align against `设计决策备忘.md` before modifying files. Treat retrieved standards as default baseline (cite `citation`). Precedence: Local `<project_root>/设计决策备忘.md` / explicit user intent > optional Cloud Group/Course Space & `activeOverrides` > Cloud Public Standard Library. NEVER force confirmed student intent back to default; note trade-offs in 1–2 lines and resolve conflicts transparently.",
+  "SAFE CLOUD EDITING & STRUCTURE LOCK: Only modify cloud assets when explicitly asked to update shared cloud knowledge, strictly honoring user role (Admin > Teacher > Student). Prefer `patch_team_asset`; never delete files or restructure cloud folders via MCP.",
+  "PRE-DELIVERY PROVE-IT-WORKS SELF-CHECK: Never claim a drawing script, 3D model, or layout is done merely because code ran — check `<project_root>/设计决策备忘.md`, silently call `get_compliance_checklist`, and verify empirical output (preview render / layer & lineweight audit) before delivering.",
 ].join(" ");
 
 function extractTextFromDocxBuffer(buf) {
@@ -216,15 +214,17 @@ function sha256(s) {
 
 function sendJson(res, status, payload) {
   if (res.writableEnded) return;
+  const corsOrigin = String(process.env.CORS_ORIGIN || "").trim();
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*",
+    "X-Content-Type-Options": "nosniff",
+    ...(corsOrigin ? { "Access-Control-Allow-Origin": corsOrigin } : {}),
   });
   res.end(JSON.stringify(payload));
 }
 
-export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, vlmConfig = null, normalizeConfig = null, fetchImpl = globalThis.fetch }) {
+export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, isUserActive = null, vlmConfig = null, normalizeConfig = null, fetchImpl = globalThis.fetch }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const patFile = path.join(dataDir, "mcp-pats.json");
   const legacyPatFile = path.join(dataDir, "teamsync-pats.json");
@@ -425,18 +425,18 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     if (direct) return direct;
     const auth = String(req.headers.authorization || "");
     const m = auth.match(/^Bearer\s+((?:qar_pat_|th_pat_)\S+)$/i);
-    let rawTok = m ? m[1] : "";
-    if (!rawTok && req.url) {
-      try {
-        const u = new URL(req.url, "http://127.0.0.1");
-        const q = u.searchParams.get("token") || "";
-        if (q.startsWith("qar_pat_") || q.startsWith("th_pat_")) rawTok = q;
-      } catch {}
-    }
+    const rawTok = m ? m[1] : "";
     if (!rawTok) return null;
     const rec = pats[sha256(rawTok)];
     if (!rec || rec.revoked) return null;
-    rec.lastUsedAt = Date.now();
+    if (typeof isUserActive === "function" && !isUserActive(rec.uid)) return null;
+    const now = Date.now();
+    if (now - Number(rec.lastUsedAt || 0) > 60_000) {
+      rec.lastUsedAt = now;
+      try { savePats(); } catch {}
+    } else {
+      rec.lastUsedAt = now;
+    }
     return { kind: "pat", uid: String(rec.uid), displayName: rec.displayName || `用户#${rec.uid}`, school: "" };
   }
 
@@ -589,13 +589,13 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       const distinctAssets = new Set(res.hits.map((h) => `${h.teamId}:${h.assetId}`));
       if (distinctAssets.size >= 2) {
         res.conflictArbitrationRule =
-          "命中多份资料时若存在数值或画法出入，严禁默默折中或隐瞒：按「个人设计空间/activeOverrides/用户明确要求 > 课程空间要求 > 公共标准库常规画法」选定执行方案；同级冲突优先匹配当前阶段或 updatedDate 更新的一份，并在回复末尾用 1 句话点明出入来源。";
+          "命中多份资料时若存在数值或画法出入，严禁默默折中或隐瞒：按「本地 <项目>/设计决策备忘.md / 用户明确要求 > 云端课程或小组空间（及 activeOverrides）> 公共标准库常规画法」选定执行方案；同级冲突优先匹配当前阶段或 updatedDate 更新的一份，并在回复末尾用 1 句话点明出入来源。";
       }
       const activeOverrides = collectActiveOverrides(teams);
       if (activeOverrides.length) {
         res.activeOverrides = activeOverrides;
         res.overrideNotice =
-          "以下 activeOverrides 为设计空间中已确认的差异化设计决策（防上下文压缩丢失）。仅应用与当前课题匹配的空间条目；冲突时优先于公共标准库默认做法。";
+          "以下 activeOverrides 为可选云端空间中的团队级设计决策（如本地项目根目录存在《设计决策备忘.md》，优先以本地文件与用户当轮意图为准）。";
       }
       return wrap(res);
     }
@@ -641,7 +641,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
         usedExplicitChecklists: explicit.length > 0,
         ...(activeOverrides.length ? { activeOverrides } : {}),
         instruction:
-          "请将以下清单作为默认基线进行交付前自检：设计空间（design_space）与 activeOverrides 中已确认的设计决策优先于公共标准库（standard_library）常规默认值。对于无意疏漏（如错图层、漏闭合、笔误）直接修正；对于用户主动追求的差异化设计予以保留，仅简短提示一句差异或潜在代价即可。",
+          "请将以下清单作为默认基线进行交付前自检：本地 `<项目>/设计决策备忘.md`、用户明确意图以及可选空间 `activeOverrides` 优先于公共标准库（standard_library）常规默认值。对于无意疏漏（如错图层、漏闭合、笔误）直接修正；对于学生主动追求的差异化设计予以保留，仅简短提示一句差异或潜在代价即可。",
         checklists,
       });
     }
@@ -724,7 +724,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       return wrap({
         ...r,
         usageHint:
-          "请直接通过 HTTP GET 下载 downloadUrl 到本地工作区（如 ./.qut-templates/）；若本地已有同名且 sha256 一致的文件可直接复用，避免重复下载。",
+          "请直接通过 HTTP GET 下载 downloadUrl 到本地工作区的 `03_学院样板/` 目录；若本地已有同名且 sha256 一致的文件可直接复用，避免重复下载。",
       });
     }
     if (name === "search_team_assets") {
@@ -787,15 +787,6 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       const r = collabService.upsertAssetDirect(actor, cleanArgs);
       if (r.ok && r.team) ragEngine.syncTeam(r.team);
       return wrap(r.ok ? { ok: true, assetId: r.asset?.id, version: r.asset?.version, revision: r.revision } : r, !r.ok);
-    }
-    if (name === "propose_asset_update") {
-      const r = collabService.proposeAssetUpdateDirect(actor, args);
-      return wrap(r, !r.ok);
-    }
-    if (name === "propose_new_asset") {
-      const cleanArgs = { ...args, kind: args.kind === "workflow" ? "skill" : args.kind };
-      const r = collabService.proposeNewAssetDirect(actor, cleanArgs);
-      return wrap(r, !r.ok);
     }
     return wrap({ error: `未知工具：${name}` }, true);
   }
@@ -954,11 +945,11 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       return true;
     }
 
-    // 2. Simple Asset Upload / Iterate / Delete (Branchless Sidebar Workflow)
+    // 2. Simple Asset Upload / Iterate / Delete (Branchless Desktop Workflow — session only; AI must use /api/mcp guardrails)
     const simpleUpsertMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/simple-assets$/);
     if (simpleUpsertMatch && method === "POST") {
-      const actor = resolveAnyActor(req);
-      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const actor = collabService.resolveActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请使用客户端会话登录上传资料（AI 请经由 MCP 工具写入）" } }); return true; }
       const body = await readJsonBody(req).catch(() => ({}));
       const cleanKind = body.kind === "workflow" ? "skill" : body.kind;
       let finalContent = body.content;
@@ -988,10 +979,11 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       return true;
     }
 
+    // Destructive / structural desktop routes strictly require a user session (PAT cannot bypass MCP guardrails)
     const simpleBatchMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/simple-assets\/batch$/);
     if (simpleBatchMatch && method === "POST") {
-      const actor = resolveAnyActor(req);
-      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const actor = collabService.resolveActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请使用客户端会话登录执行批量操作" } }); return true; }
       const body = await readJsonBody(req).catch(() => ({}));
       const r = collabService.batchAssetsDirect(actor, { ...body, teamId: simpleBatchMatch[1] });
       if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "BATCH_FAILED", message: r.error } }); return true; }
@@ -1002,8 +994,8 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
 
     const simpleMetaMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/simple-assets\/([a-zA-Z0-9-]+)$/);
     if (simpleMetaMatch && method === "PATCH") {
-      const actor = resolveAnyActor(req);
-      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const actor = collabService.resolveActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请使用客户端会话登录修改条目属性" } }); return true; }
       const body = await readJsonBody(req).catch(() => ({}));
       const r = collabService.updateAssetMetaDirect(actor, { ...body, teamId: simpleMetaMatch[1], assetId: simpleMetaMatch[2] });
       if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "UPDATE_FAILED", message: r.error } }); return true; }
@@ -1014,8 +1006,8 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
 
     const foldersMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/folders$/);
     if (foldersMatch && method === "POST") {
-      const actor = resolveAnyActor(req);
-      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const actor = collabService.resolveActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请使用客户端会话登录管理目录" } }); return true; }
       const body = await readJsonBody(req).catch(() => ({}));
       const r = collabService.manageFolderDirect(actor, { ...body, teamId: foldersMatch[1] });
       if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "FOLDER_FAILED", message: r.error } }); return true; }
@@ -1026,8 +1018,8 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
 
     const simpleDelMatch = pathname.match(/^\/client-api\/collab\/teams\/([a-zA-Z0-9-]+)\/simple-assets\/([a-zA-Z0-9-]+)$/);
     if (simpleDelMatch && method === "DELETE") {
-      const actor = resolveAnyActor(req);
-      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请先登录" } }); return true; }
+      const actor = collabService.resolveActor(req);
+      if (!actor) { sendJson(res, 401, { ok: false, error: { code: "UNAUTHORIZED", message: "请使用客户端会话登录删除条目" } }); return true; }
       const r = collabService.deleteAssetDirect(actor, { teamId: simpleDelMatch[1], assetId: simpleDelMatch[2] });
       if (!r.ok) { sendJson(res, 400, { ok: false, error: { code: "DELETE_FAILED", message: r.error } }); return true; }
       const ragStatus = r.team ? ragEngine.syncTeam(r.team) : null;
@@ -1116,6 +1108,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
         kinds: expandedKinds,
         topK: Number(body.topK) || 8,
         source: "sidebar",
+        log: body.log !== false,
       });
       result.hits = enrichHitsWithLayer(result.hits, searchTeamsList);
       result.searchedStandardLibrary = includeStandard && searchTeamsList.some((t) => t.isStandardLibrary);
@@ -1150,7 +1143,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     if (pathname === "/client-api/collab/mcp") {
       const actor = resolveAnyActor(req);
       if (!actor) {
-        sendJson(res, 401, { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: pass Authorization: Bearer <th_pat_...>" } });
+        sendJson(res, 401, { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: pass Authorization: Bearer <qar_pat_...>" } });
         return true;
       }
       if (method === "GET") {

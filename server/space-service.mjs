@@ -41,10 +41,12 @@ const AVATAR_COLORS = ["#365d93", "#1b6a4d", "#6d4c9c", "#b55d2b", "#2a7b88", "#
 
 function sendJson(res, status, payload) {
   if (res.writableEnded) return;
+  const corsOrigin = String(process.env.CORS_ORIGIN || "").trim();
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*",
+    "X-Content-Type-Options": "nosniff",
+    ...(corsOrigin ? { "Access-Control-Allow-Origin": corsOrigin } : {}),
   });
   res.end(JSON.stringify(payload));
 }
@@ -1475,9 +1477,9 @@ export function createSpaceService({
       return ok(res, { team: { ...summarizeTeamForUser(newTeam, actor.uid), inviteCode: newTeam.inviteCode }, copiedCount: clonedAssets.length }), true;
     }
 
-    // ---- Storage Config & Test (Admin Only on Standard Library) ----
+    // ---- Storage Config & Test (System Admin Only) ----
     if (method === "POST" && rest === "storage") {
-      if (!sysAdmin && (!isAdmin || team.isStandardLibrary)) {
+      if (!sysAdmin) {
         return fail(res, 403, "ADMIN_REQUIRED", "仅系统管理员可配置全局对象存储"), true;
       }
       const body = await readJsonBody(req).catch(() => null);
@@ -1486,6 +1488,8 @@ export function createSpaceService({
       if (isWebDav) {
         const checked = validateWebDavConfig(body);
         if (checked.error) return fail(res, 400, "INVALID_STORAGE", checked.error), true;
+        const dnsCheck = await assertPublicStorageEndpoint(checked.endpoint);
+        if (!dnsCheck.ok) return fail(res, 400, "INVALID_ENDPOINT", dnsCheck.error), true;
         let secretEnc = team.storage?.mode === "webdav" ? team.storage.secretEnc || "" : "";
         if (checked.password) secretEnc = encryptSecret(checked.password, storageKeyBuf);
         if (!secretEnc) return fail(res, 400, "MISSING_SECRET", "请填写 WebDAV 应用密码"), true;
@@ -1501,6 +1505,8 @@ export function createSpaceService({
       } else {
         const checked = validateS3Config(body);
         if (checked.error) return fail(res, 400, "INVALID_STORAGE", checked.error), true;
+        const dnsCheck = await assertPublicStorageEndpoint(checked.endpoint);
+        if (!dnsCheck.ok) return fail(res, 400, "INVALID_ENDPOINT", dnsCheck.error), true;
         let secretEnc = team.storage && team.storage.mode !== "webdav" ? team.storage.secretEnc || "" : "";
         if (checked.secretAccessKey) secretEnc = encryptSecret(checked.secretAccessKey, storageKeyBuf);
         if (!secretEnc) return fail(res, 400, "MISSING_SECRET", "请填写 Secret Access Key"), true;
@@ -1523,7 +1529,7 @@ export function createSpaceService({
     }
 
     if (method === "DELETE" && rest === "storage") {
-      if (!sysAdmin && (!isAdmin || team.isStandardLibrary)) {
+      if (!sysAdmin) {
         return fail(res, 403, "ADMIN_REQUIRED", "仅系统管理员可解绑对象存储"), true;
       }
       team.storage = null;
@@ -1533,20 +1539,49 @@ export function createSpaceService({
     }
 
     if (method === "POST" && rest === "storage/test") {
-      if (!sysAdmin && (!isAdmin || team.isStandardLibrary)) {
+      if (!sysAdmin) {
         return fail(res, 403, "ADMIN_REQUIRED", "仅系统管理员可测试存储连接"), true;
       }
-      const { storage: eff } = resolveEffectiveStorage(team);
-      if (!eff?.endpoint || !eff?.secretEnc) return fail(res, 400, "NO_STORAGE", "请先保存存储配置后再测试连接"), true;
+      const body = await readJsonBody(req).catch(() => ({}));
+      const { storage: savedEff } = resolveEffectiveStorage(team);
+      let eff = savedEff;
+      let secret = "";
+
+      if (body && typeof body === "object" && body.endpoint) {
+        const isWebDav = body.mode === "webdav" || ["jianguoyun", "webdav"].includes(String(body.provider || ""));
+        if (isWebDav) {
+          const checked = validateWebDavConfig(body);
+          if (checked.error) return fail(res, 400, "INVALID_STORAGE", checked.error), true;
+          secret = checked.password || (savedEff?.mode === "webdav" && savedEff?.secretEnc ? decryptSecret(savedEff.secretEnc, storageKeyBuf) : "");
+          if (!secret) return fail(res, 400, "MISSING_SECRET", "请填写 WebDAV 应用密码"), true;
+          eff = { mode: "webdav", endpoint: checked.endpoint, username: checked.username, basePath: checked.basePath };
+        } else {
+          const checked = validateS3Config(body);
+          if (checked.error) return fail(res, 400, "INVALID_STORAGE", checked.error), true;
+          secret = checked.secretAccessKey || (savedEff && savedEff.mode !== "webdav" && savedEff?.secretEnc ? decryptSecret(savedEff.secretEnc, storageKeyBuf) : "");
+          if (!secret) return fail(res, 400, "MISSING_SECRET", "请填写 Secret Access Key"), true;
+          eff = {
+            mode: "s3",
+            endpoint: checked.endpoint,
+            bucket: checked.bucket,
+            region: checked.region,
+            accessKeyId: checked.accessKeyId,
+            pathStyle: checked.pathStyle,
+          };
+        }
+      } else {
+        if (!eff?.endpoint || !eff?.secretEnc) return fail(res, 400, "NO_STORAGE", "请先填写或保存存储配置后再测试连接"), true;
+        secret = decryptSecret(eff.secretEnc, storageKeyBuf);
+      }
+
       const dnsCheck = await assertPublicStorageEndpoint(eff.endpoint);
       if (!dnsCheck.ok) return fail(res, 400, "INVALID_ENDPOINT", dnsCheck.error), true;
       try {
-        const secret = decryptSecret(eff.secretEnc, storageKeyBuf);
         if (eff.mode === "webdav") {
           const auth = buildWebDavAuthHeader(eff.username, secret);
           const resp = await fetch(eff.endpoint, { method: "PROPFIND", headers: { Authorization: auth, Depth: "0" }, signal: AbortSignal.timeout(8000) });
           if (!resp.ok && resp.status !== 207) return fail(res, 502, "STORAGE_TEST_FAILED", `WebDAV 连接测试失败 (HTTP ${resp.status})`), true;
-          return ok(res, { connected: true, mode: "webdav" }), true;
+          return ok(res, { connected: true, mode: "webdav", message: "WebDAV 连接测试通过" }), true;
         }
         const probeKey = `qut-arag/spaces/${team.id}/.probe-${Date.now()}`;
         const putUrl = presignS3Url({
@@ -1574,7 +1609,7 @@ export function createSpaceService({
           pathStyle: eff.pathStyle !== false,
         });
         await fetch(delUrl, { method: "DELETE", signal: AbortSignal.timeout(5000) }).catch(() => {});
-        return ok(res, { connected: true, mode: "s3" }), true;
+        return ok(res, { connected: true, mode: "s3", message: "对象存储读写测试通过" }), true;
       } catch (err) {
         return fail(res, 502, "STORAGE_TEST_FAILED", `连接测试失败：${err.message}`), true;
       }
@@ -1591,18 +1626,16 @@ export function createSpaceService({
         return fail(res, 400, "INVALID_SIZE", `文件大小需在 1B 至 ${Math.round(MAX_FILE_BYTES / 1024 / 1024)} MiB 之间`), true;
       }
       const objectKey = `qut-arag/spaces/${team.id}/${Date.now()}-${crypto.randomBytes(4).toString("hex")}-${fileName}`;
-      const secret = decryptSecret(eff.secretEnc, storageKeyBuf);
       if (eff.mode === "webdav") {
-        const { fileUrl, mkcolUrls } = buildWebDavTarget({ endpoint: eff.endpoint, basePath: eff.basePath, objectKey });
+        // Proxy WebDAV uploads server-side so master WebDAV credentials are never exposed to clients
         return ok(res, {
-          mode: "webdav",
+          mode: "webdav_proxy",
           fileName,
           objectKey,
-          uploadUrl: fileUrl,
-          mkcolUrls,
-          authHeader: buildWebDavAuthHeader(eff.username, secret),
+          uploadUrl: `/api/spaces/${encodeURIComponent(team.id)}/files/webdav-upload?key=${encodeURIComponent(objectKey)}`,
         }), true;
       }
+      const secret = decryptSecret(eff.secretEnc, storageKeyBuf);
       const uploadUrl = presignS3Url({
         method: "PUT",
         endpoint: eff.endpoint,
@@ -1615,6 +1648,56 @@ export function createSpaceService({
         pathStyle: eff.pathStyle !== false,
       });
       return ok(res, { mode: "s3", fileName, objectKey, uploadUrl }), true;
+    }
+
+    if (method === "PUT" && rest === "files/webdav-upload") {
+      const u = new URL(req.url, "http://127.0.0.1");
+      const objectKey = String(u.searchParams.get("key") || "").trim();
+      const allowed1 = `qut-arag/spaces/${team.id}/`;
+      if (!objectKey || !objectKey.startsWith(allowed1) || objectKey.includes("..")) {
+        return fail(res, 403, "INVALID_KEY", "无权上传至该对象路径"), true;
+      }
+      const { storage: eff } = resolveEffectiveStorage(team);
+      if (!eff || eff.mode !== "webdav" || !eff.secretEnc) return fail(res, 400, "NO_STORAGE", "未配置 WebDAV 存储"), true;
+      const dnsCheck = await assertPublicStorageEndpoint(eff.endpoint);
+      if (!dnsCheck.ok) return fail(res, 400, "INVALID_ENDPOINT", dnsCheck.error), true;
+      const chunks = [];
+      let total = 0;
+      try {
+        await new Promise((resolve, reject) => {
+          req.on("data", (c) => {
+            total += c.length;
+            if (total > MAX_FILE_BYTES) {
+              reject(Object.assign(new Error("文件过大"), { status: 413 }));
+              req.destroy();
+              return;
+            }
+            chunks.push(c);
+          });
+          req.on("end", resolve);
+          req.on("error", reject);
+        });
+      } catch (err) {
+        return fail(res, err.status || 400, "UPLOAD_FAILED", err.message || "上传读取失败"), true;
+      }
+      const buf = Buffer.concat(chunks);
+      const secret = decryptSecret(eff.secretEnc, storageKeyBuf);
+      const auth = buildWebDavAuthHeader(eff.username, secret);
+      const { fileUrl, mkcolUrls } = buildWebDavTarget({ endpoint: eff.endpoint, basePath: eff.basePath, objectKey });
+      for (const mkUrl of mkcolUrls || []) {
+        await fetch(mkUrl, { method: "MKCOL", headers: { Authorization: auth }, signal: AbortSignal.timeout(8000) }).catch(() => {});
+      }
+      const mimeType = String(req.headers["content-type"] || "application/octet-stream").split(";")[0].trim();
+      const putResp = await fetch(fileUrl, {
+        method: "PUT",
+        headers: { Authorization: auth, "Content-Type": mimeType },
+        body: buf,
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!putResp.ok && putResp.status !== 201 && putResp.status !== 204) {
+        return fail(res, 502, "WEBDAV_ERROR", `WebDAV 上传失败 (${putResp.status})`), true;
+      }
+      return ok(res, { uploaded: true, objectKey, sizeBytes: buf.length }), true;
     }
 
     if (method === "POST" && rest === "files/presign-download") {
@@ -1665,6 +1748,8 @@ export function createSpaceService({
       }
       const { storage: eff } = resolveEffectiveStorage(team);
       if (!eff || eff.mode !== "webdav" || !eff.secretEnc) return fail(res, 400, "NO_STORAGE", "未配置 WebDAV 存储"), true;
+      const dnsCheck = await assertPublicStorageEndpoint(eff.endpoint);
+      if (!dnsCheck.ok) return fail(res, 400, "INVALID_ENDPOINT", dnsCheck.error), true;
       const secret = decryptSecret(eff.secretEnc, storageKeyBuf);
       const { fileUrl } = buildWebDavTarget({ endpoint: eff.endpoint, basePath: eff.basePath, objectKey });
       const upstream = await fetch(fileUrl, { headers: { Authorization: buildWebDavAuthHeader(eff.username, secret) }, signal: AbortSignal.timeout(30000) });
@@ -1692,7 +1777,7 @@ export function createSpaceService({
       const asset = (team.assets || []).find((a) => !a.archived && a.id === revMatch[1]);
       if (!asset) return fail(res, 404, "NOT_FOUND", "条目不存在"), true;
       const body = await readJsonBody(req).catch(() => ({}));
-      const ver = Number(body.version || 0);
+      const ver = Number(body.version || body.targetVersion || 0);
       const versions = readAssetHistory(team.id, asset.id);
       const snap = versions.find((v) => Number(v.version) === ver);
       if (!snap) return fail(res, 404, "VERSION_NOT_FOUND", "未找到该历史版本"), true;

@@ -287,6 +287,45 @@ test("QUT-ARAG standalone server: auth, 3-role RBAC, course spaces, and 3-tier M
     assert.ok(toolNames.includes("presign_asset_upload"));
     assert.equal(toolNames.some((n) => /delete|remove|move|folder/i.test(n)), false);
 
+    // (g) Security hardening: PAT cannot bypass MCP guardrails via desktop HTTP routes or query strings
+    const patDelBlocked = await srv.req("DELETE", `/api/spaces/${stdSpace.id}/simple-assets/${stdLongId}`, { token: adminPat });
+    assert.equal(patDelBlocked.status, 401);
+    const patFolderBlocked = await srv.req("POST", `/api/spaces/${stdSpace.id}/folders`, {
+      token: adminPat,
+      body: { action: "create", path: "非法绕过目录" },
+    });
+    assert.equal(patFolderBlocked.status, 401);
+    const patQueryBlocked = await srv.req("GET", `/api/mcp?token=${encodeURIComponent(adminPat)}`);
+    assert.equal(patQueryBlocked.status, 401);
+
+    // (h) Security hardening: students cannot configure BYOS storage even on personal spaces
+    const stuStorageBlocked = await srv.req("POST", `/api/spaces/${personalId}/storage`, {
+      token: stuToken,
+      body: { mode: "webdav", provider: "webdav", endpoint: "https://example.com/dav", username: "u", password: "p" },
+    });
+    assert.equal(stuStorageBlocked.status, 403);
+
+    // (i) History revert works cleanly with { version } (and backward-compatible targetVersion)
+    const revRes = await srv.req("POST", `/api/spaces/${stdSpace.id}/assets/${stdLongId}/revert`, {
+      token: adminToken,
+      body: { version: 1 },
+    });
+    assert.equal(revRes.status, 200);
+    assert.equal(revRes.json.data.asset.version, 3);
+    assert.match(revRes.json.data.asset.content, /480mm/);
+
+    // (j) Eval search with log:false does not pollute zero-hit blind spots
+    const evalSearch = await srv.req("POST", `/api/spaces/${stdSpace.id}/rag/search`, {
+      token: adminToken,
+      body: { query: "评测专用的零命中测试词XYZ999", log: false },
+    });
+    assert.equal(evalSearch.status, 200);
+    const insights = await srv.req("GET", `/api/spaces/${stdSpace.id}/rag/insights`, { token: adminToken });
+    assert.equal(
+      (insights.json.data.zeroHitQueries || []).some((z) => z.query.includes("XYZ999")),
+      false
+    );
+
     // 5. Profile display name update, course member promote/remove, leave & delete space
     const profRes = await srv.req("POST", "/api/auth/profile", {
       token: stuToken,

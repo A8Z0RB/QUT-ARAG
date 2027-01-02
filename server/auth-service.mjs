@@ -266,6 +266,11 @@ export function createAuthService({
     };
   }
 
+  function isUserActive(uid) {
+    const rec = db.byUid[String(uid || "")];
+    return Boolean(rec && !rec.disabled);
+  }
+
   return {
     register,
     login,
@@ -276,5 +281,6 @@ export function createAuthService({
     verifySessionToken,
     listAuthAccounts,
     getAuthConfig,
+    isUserActive,
   };
 }
