@@ -122,11 +122,34 @@ test("mcp-installer installs qut-arag cleanly, auto-cleans legacy cocollab entri
     assert.equal(agyJson.mcpServers["qut-arag"].url, url);
     assert.ok(fs.readFileSync(path.join(home, ".gemini", "config", "GEMINI.md"), "utf8").includes("search_knowledge_base"));
 
-    const clients = mcpInstaller.inspectMcpClients({ overrideHome: home });
+    const clients = mcpInstaller.inspectMcpClients({ overrideHome: home, expectedMcpUrl: url });
     assert.equal(clients.find((c) => c.id === "codex")?.installed, true);
     assert.equal(clients.find((c) => c.id === "codex")?.ruleInstalled, true);
+    assert.equal(clients.find((c) => c.id === "codex")?.outdated, false);
     assert.equal(clients.find((c) => c.id === "antigravity")?.installed, true);
+    assert.equal(clients.find((c) => c.id === "antigravity")?.outdated, false);
     assert.equal(clients.find((c) => c.id === "workbuddy")?.installed, true);
+
+    // Outdated detection: URL change -> marks outdated with clear reason
+    const shifted = mcpInstaller.inspectMcpClients({ overrideHome: home, expectedMcpUrl: "https://new-domain.example/arag/api/mcp" });
+    const shiftedCodex = shifted.find((c) => c.id === "codex");
+    assert.equal(shiftedCodex?.outdated, true);
+    assert.ok(shiftedCodex?.outdatedReasons.some((r) => r.includes("MCP 地址已变更")));
+
+    // Outdated detection: legacy cocollab-only config -> marks outdated
+    fs.writeFileSync(
+      codexPath,
+      '[mcp_servers.existing]\ncommand = "node"\nargs = ["server.js"]\n\n[mcp_servers.cocollab]\nurl = "https://api.cocollab.top/client-api/collab/mcp"\n',
+      "utf8"
+    );
+    const legacyScan = mcpInstaller.inspectMcpClients({ overrideHome: home, expectedMcpUrl: url });
+    const legacyCodex = legacyScan.find((c) => c.id === "codex");
+    assert.equal(legacyCodex?.outdated, true);
+    assert.ok(legacyCodex?.outdatedReasons.some((r) => r.includes("旧版")));
+
+    // Re-install fixes outdated state cleanly
+    mcpInstaller.installMcpToClient({ clientId: "codex", mcpUrl: url, token: "qar_pat_tok2", overrideHome: home });
+    assert.equal(mcpInstaller.inspectMcpClients({ overrideHome: home, expectedMcpUrl: url }).find((c) => c.id === "codex")?.outdated, false);
 
     // Uninstall preserves existing servers AND user's personal AGENTS.md rules
     mcpInstaller.uninstallMcpFromClient({ clientId: "codex", overrideHome: home });

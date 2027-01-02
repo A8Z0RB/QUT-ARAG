@@ -548,14 +548,74 @@ function registerIpc() {
     apiRequest(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: "DELETE" })
   );
 
-  // ---- One-Click MCP Config Import / Uninstall for Local AI Clients ----
-  ipcMain.handle("mcp:inspect-clients", () => ({
-    clients: mcpInstaller.inspectMcpClients(),
-  }));
+  async function verifyMcpTokenAlive(mcpUrl, token) {
+    const raw = String(token || "").trim();
+    if (!raw || !mcpUrl) return false;
+    if (process.env.TEAMSYNC_HEADLESS_TEST) {
+      return raw.startsWith("qar_pat_");
+    }
+    try {
+      const resp = await fetch(mcpUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${raw}` },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (resp.status === 401 || resp.status === 403) return false;
+      return resp.ok ? true : null;
+    } catch {
+      return null; // network hiccup: do not falsely mark token revoked
+    }
+  }
 
-  ipcMain.handle("mcp:install-client", async (_ev, { clientId, token = "", autoRestart = true }) => {
+  // ---- One-Click MCP Config Import / Uninstall for Local AI Clients ----
+  ipcMain.handle("mcp:inspect-clients", async () => {
+    const expectedMcpUrl = collabApi.getMcpEndpointUrl();
+    const rawClients = mcpInstaller.inspectMcpClients({ expectedMcpUrl });
+    const checked = await Promise.all(
+      rawClients.map(async (c) => {
+        const reasons = [...(c.outdatedReasons || [])];
+        if (c.installed && c._rawToken && appState?.token) {
+          const alive = await verifyMcpTokenAlive(expectedMcpUrl, c._rawToken);
+          if (alive === false && !reasons.includes("访问密钥已失效")) {
+            reasons.push("访问密钥已失效");
+          }
+        }
+        const { _rawToken: _drop, ...safeClient } = c;
+        return {
+          ...safeClient,
+          outdated: reasons.length > 0,
+          outdatedReasons: reasons,
+          outdatedMessage: reasons.length > 0 ? `${safeClient.label} 已过时，需要重新导入重启` : "",
+        };
+      })
+    );
+    return { clients: checked, expectedMcpUrl, configVersion: mcpInstaller.MCP_CONFIG_VERSION };
+  });
+
+  ipcMain.handle("mcp:install-client", async (_ev, { clientId, token = "", autoRestart = true, forceNewToken = false }) => {
+    const mcpUrl = collabApi.getMcpEndpointUrl();
     let rawToken = String(token || "").trim();
     let createdNewToken = false;
+    let reusedToken = false;
+
+    // Prefer reusing an existing valid qar_pat_* token so updates do not needlessly rotate user keys
+    if (!rawToken && !forceNewToken) {
+      const inspected = mcpInstaller.inspectMcpClients({ expectedMcpUrl: mcpUrl });
+      const selfClient = inspected.find((c) => c.id === clientId);
+      const candidates = [
+        selfClient?._rawToken,
+        ...inspected.filter((c) => c.id !== clientId).map((c) => c._rawToken),
+      ].filter((t) => t && t.startsWith("qar_pat_"));
+      for (const cand of candidates) {
+        const alive = await verifyMcpTokenAlive(mcpUrl, cand);
+        if (alive === true || alive === null) {
+          rawToken = cand;
+          reusedToken = true;
+          break;
+        }
+      }
+    }
+
     if (!rawToken) {
       const created = await apiRequest("/api/auth/tokens", {
         method: "POST",
@@ -564,7 +624,6 @@ function registerIpc() {
       rawToken = created.token;
       createdNewToken = true;
     }
-    const mcpUrl = collabApi.getMcpEndpointUrl();
     const res = mcpInstaller.installMcpToClient({ clientId, mcpUrl, token: rawToken });
     let restartResult = { restarted: false, launched: false };
     if (autoRestart) {
@@ -576,6 +635,7 @@ function registerIpc() {
       ...res,
       token: createdNewToken ? rawToken : "",
       createdNewToken,
+      reusedToken,
       restarted: Boolean(restartResult.restarted),
       launched: Boolean(restartResult.launched),
     };

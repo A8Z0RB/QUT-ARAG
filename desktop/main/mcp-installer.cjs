@@ -13,7 +13,10 @@ const path = require("node:path");
 
 const SERVER_KEY = "qut-arag";
 const LEGACY_SERVER_KEY = "cocollab";
+const MCP_CONFIG_VERSION = "2027.01.02";
 const RULE_FENCE_START = "<!-- QUT-ARAG:MCP_RULE:START -->";
+const RULE_VER_PREFIX = "<!-- QUT-ARAG:RULE_VER:";
+const RULE_VER_RE = /<!-- QUT-ARAG:RULE_VER:([0-9.]+)\s*-->/;
 const RULE_FENCE_END = "<!-- QUT-ARAG:MCP_RULE:END -->";
 const LEGACY_RULE_FENCE_START = "<!-- COCOLLAB:MCP_RULE:START -->";
 const LEGACY_RULE_FENCE_END = "<!-- COCOLLAB:MCP_RULE:END -->";
@@ -31,6 +34,7 @@ const SEAMLESS_GLOBAL_TRIGGER_RULE = [
   "- 改图先对齐与冲突仲裁：接到模糊修改指令时，先对照 `设计决策备忘.md` 确认哪些硬前提不可动再动手。仲裁优先级严格遵循：**本地 `<项目>/设计决策备忘.md` / 用户本轮明确要求 > （若有）云端课程或小组空间及 `activeOverrides` > 云端公共标准库常规做法**；未作特殊要求时默认遵循知识库并注明来源 `citation`。",
   "- 出图必实证验收（Prove-It-Works）：输出建筑建模、CAD 绘图脚本、空间排布或展板成果前，**严禁仅凭“脚本已生成”口头宣告完成**；必须先核对本地 `设计决策备忘.md`、静默调用 `get_compliance_checklist` 做基线核查，并导出预览图或核查图层线宽/净距输出实证（无意疏漏直接修正，学生确认的创意予以保留）。",
   "- 云端受控编辑：仅在用户明确要求更新云端共享资料时经由 MCP 修改，严格受账号角色权限约束（仅管理员改公共标准库、仅教师改课程空间、学生仅写可选自建/小组空间），优先调用 `patch_team_asset` 局部补丁，严禁擅自更改云端目录树或删除文件。",
+  "- 配置过时提醒：若调用 QUT-ARAG MCP 出现 401/认证失效/连接失败，或工具返回 `mcpUpdateNotice` 提示地址/密钥/规则已过时，请在回复末尾提醒用户：打开「QUT-ARAG 桌面端 → MCP 接入」，对当前 AI 客户端点击「重新导入重启」即可自动更新恢复。",
 ].join("\n");
 
 function getHomeDir(overrideHome = "") {
@@ -92,22 +96,25 @@ function getClientCatalog(overrideHome = "") {
 }
 
 function buildJsonServerEntry(clientId, mcpUrl, token) {
-  const auth = `Bearer ${token}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "X-QUT-ARAG-Client-Ver": MCP_CONFIG_VERSION,
+  };
   if (clientId === "windsurf") {
-    return { serverUrl: mcpUrl, headers: { Authorization: auth } };
+    return { serverUrl: mcpUrl, headers };
   }
   if (clientId === "workbuddy") {
     return {
       type: "http",
       url: mcpUrl,
-      headers: { Authorization: auth },
+      headers,
       description: "QUT-ARAG 青岛理工大学建筑知识库与规范底座",
     };
   }
   if (clientId === "claude") {
-    return { type: "http", url: mcpUrl, headers: { Authorization: auth } };
+    return { type: "http", url: mcpUrl, headers };
   }
-  return { url: mcpUrl, headers: { Authorization: auth } };
+  return { url: mcpUrl, headers };
 }
 
 function writeFileAtomic(filePath, content) {
@@ -147,13 +154,47 @@ function upsertCodexToml(rawText, mcpUrl, token) {
   const block = [
     `[mcp_servers.${SERVER_KEY}]`,
     `url = ${escToml(mcpUrl)}`,
-    `http_headers = { Authorization = ${escToml(`Bearer ${token}`)} }`,
+    `http_headers = { Authorization = ${escToml(`Bearer ${token}`)}, "X-QUT-ARAG-Client-Ver" = ${escToml(MCP_CONFIG_VERSION)} }`,
   ].join("\n");
   return cleaned ? `${cleaned}\n\n${block}\n` : `${block}\n`;
 }
 
 function hasCodexServer(rawText) {
   return /^\s*\[mcp_servers\.(?:"?qut-arag"?)\]\s*(?:#.*)?$/m.test(String(rawText || ""));
+}
+
+function extractTomlSectionBody(rawText, sectionName) {
+  const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+  const headerRe = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/;
+  let active = false;
+  const out = [];
+  for (const line of lines) {
+    const m = line.match(headerRe);
+    if (m) {
+      const sec = m[1].trim();
+      active = sec === sectionName || sec === sectionName.replace(/\.([^.]+)$/, '."$1"');
+      continue;
+    }
+    if (active) out.push(line);
+  }
+  return out.join("\n");
+}
+
+function parseCodexEntry(rawText) {
+  const hasCur = hasCodexServer(rawText);
+  const hasLegacy = /^\s*\[mcp_servers\.(?:"?cocollab"?)\]\s*(?:#.*)?$/m.test(String(rawText || ""));
+  if (!hasCur && !hasLegacy) return { installed: false, legacyInstalled: false, url: "", token: "", clientVer: "" };
+  const body = extractTomlSectionBody(rawText, hasCur ? `mcp_servers.${SERVER_KEY}` : `mcp_servers.${LEGACY_SERVER_KEY}`);
+  const urlM = body.match(/^\s*url\s*=\s*"([^"]+)"/m);
+  const authM = body.match(/Authorization\s*=\s*"Bearer\s+([^"]+)"/i);
+  const verM = body.match(/"?X-QUT-ARAG-Client-Ver"?\s*=\s*"([^"]+)"/i);
+  return {
+    installed: hasCur,
+    legacyInstalled: hasLegacy,
+    url: urlM ? urlM[1].trim() : "",
+    token: authM ? authM[1].trim() : "",
+    clientVer: verM ? verM[1].trim() : "",
+  };
 }
 
 function escapeRegExp(s) {
@@ -167,10 +208,10 @@ function stripLegacyFencedRule(text) {
 
 function upsertFencedRule(filePath, ruleBody = SEAMLESS_GLOBAL_TRIGGER_RULE) {
   if (!filePath) return false;
-  const fenced = `${RULE_FENCE_START}\n${String(ruleBody || "").trim()}\n${RULE_FENCE_END}`;
+  const fenced = `${RULE_FENCE_START}\n${RULE_VER_PREFIX}${MCP_CONFIG_VERSION} -->\n${String(ruleBody || "").trim()}\n${RULE_FENCE_END}`;
   const rawPrev = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n") : "";
   const prev = stripLegacyFencedRule(rawPrev);
-  const re = new RegExp(`${escapeRegExp(RULE_FENCE_START)}[\\s\\S]*?${escapeRegExp(RULE_FENCE_END)}`, "m");
+  const re = new RegExp(`<!-- QUT-ARAG:MCP_RULE:START(?:\\s+v=[0-9.]+)?\\s*-->[\\s\\S]*?${escapeRegExp(RULE_FENCE_END)}`, "m");
   let next;
   if (re.test(prev)) {
     next = prev.replace(re, fenced);
@@ -185,7 +226,7 @@ function upsertFencedRule(filePath, ruleBody = SEAMLESS_GLOBAL_TRIGGER_RULE) {
 function removeFencedRule(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return false;
   const prev = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
-  const reCur = new RegExp(`\\n*${escapeRegExp(RULE_FENCE_START)}[\\s\\S]*?${escapeRegExp(RULE_FENCE_END)}\\n*`, "g");
+  const reCur = new RegExp(`\\n*<!-- QUT-ARAG:MCP_RULE:START(?:\\s+v=[0-9.]+)?\\s*-->[\\s\\S]*?${escapeRegExp(RULE_FENCE_END)}\\n*`, "g");
   const reOld = new RegExp(`\\n*${escapeRegExp(LEGACY_RULE_FENCE_START)}[\\s\\S]*?${escapeRegExp(LEGACY_RULE_FENCE_END)}\\n*`, "g");
   if (!reCur.test(prev) && !reOld.test(prev)) return false;
   const next = prev.replace(reCur, "\n\n").replace(reOld, "\n\n").replace(/^\n+|\n+$/g, "");
@@ -197,39 +238,103 @@ function removeFencedRule(filePath) {
   return true;
 }
 
-function hasFencedRule(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) return false;
+function readFencedRuleInfo(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return { installed: false, legacy: false, version: "" };
   try {
-    return fs.readFileSync(filePath, "utf8").includes(RULE_FENCE_START);
-  } catch {
-    return false;
-  }
+    const raw = fs.readFileSync(filePath, "utf8");
+    if (raw.includes(RULE_FENCE_START) || /<!-- QUT-ARAG:MCP_RULE:START\s+v=[0-9.]+\s*-->/.test(raw)) {
+      const vm = raw.match(RULE_VER_RE);
+      return { installed: true, legacy: false, version: vm ? vm[1] : "legacy" };
+    }
+    if (raw.includes(LEGACY_RULE_FENCE_START)) return { installed: false, legacy: true, version: "legacy" };
+  } catch {}
+  return { installed: false, legacy: false, version: "" };
 }
 
-function inspectMcpClients({ overrideHome = "" } = {}) {
+function hasFencedRule(filePath) {
+  return readFencedRuleInfo(filePath).installed;
+}
+
+function normalizeUrlForCompare(u) {
+  return String(u || "").trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function inspectMcpClients({ overrideHome = "", expectedMcpUrl = "" } = {}) {
+  const normExpected = normalizeUrlForCompare(expectedMcpUrl);
   return getClientCatalog(overrideHome).map((client) => {
     const detected = fs.existsSync(client.detectDir) || fs.existsSync(client.configPath);
     let installed = false;
+    let legacyInstalled = false;
+    let configuredUrl = "";
+    let token = "";
+    let clientVer = "";
+
     if (fs.existsSync(client.configPath)) {
       try {
         const raw = fs.readFileSync(client.configPath, "utf8");
         if (client.format === "toml") {
-          installed = hasCodexServer(raw);
+          const info = parseCodexEntry(raw);
+          installed = info.installed;
+          legacyInstalled = info.legacyInstalled;
+          configuredUrl = info.url;
+          token = info.token;
+          clientVer = info.clientVer;
         } else {
           const parsed = JSON.parse(raw);
-          installed = Boolean(parsed?.mcpServers?.[SERVER_KEY]);
+          const curEntry = parsed?.mcpServers?.[SERVER_KEY];
+          const oldEntry = parsed?.mcpServers?.[LEGACY_SERVER_KEY];
+          installed = Boolean(curEntry);
+          legacyInstalled = Boolean(oldEntry);
+          const entry = curEntry || oldEntry;
+          if (entry && typeof entry === "object") {
+            configuredUrl = String(entry.url || entry.serverUrl || "").trim();
+            const authHeader = String(entry.headers?.Authorization || entry.headers?.authorization || "").trim();
+            const bm = authHeader.match(/^Bearer\s+(\S+)$/i);
+            token = bm ? bm[1].trim() : "";
+            clientVer = String(entry.headers?.["X-QUT-ARAG-Client-Ver"] || entry.headers?.["x-qut-arag-client-ver"] || "").trim();
+          }
         }
       } catch {}
     }
+
+    const ruleInfo = readFencedRuleInfo(client.rulePath);
+    const outdatedReasons = [];
+    if (!installed && legacyInstalled) {
+      outdatedReasons.push("仍为旧版 Cocollab 配置");
+    } else if (installed) {
+      if (normExpected && configuredUrl && normalizeUrlForCompare(configuredUrl) !== normExpected) {
+        outdatedReasons.push("MCP 地址已变更");
+      }
+      if (!token) {
+        outdatedReasons.push("缺少访问密钥");
+      } else if (token.startsWith("th_pat_")) {
+        outdatedReasons.push("访问密钥为旧版格式");
+      }
+      if (client.rulePath && (!ruleInfo.installed || ruleInfo.version !== MCP_CONFIG_VERSION)) {
+        outdatedReasons.push("本地触发规则已更新");
+      } else if (clientVer && clientVer < MCP_CONFIG_VERSION) {
+        outdatedReasons.push("配置版本已更新");
+      }
+    }
+
     return {
       id: client.id,
       label: client.label,
       format: client.format,
       configPath: client.configPath,
       rulePath: client.rulePath || "",
-      ruleInstalled: hasFencedRule(client.rulePath),
+      ruleInstalled: ruleInfo.installed,
+      ruleVersion: ruleInfo.version,
+      configuredUrl,
+      hasToken: Boolean(token),
+      tokenPrefix: token ? token.slice(0, 14) + "…" : "",
+      _rawToken: token,
+      clientVer,
       detected,
       installed,
+      legacyInstalled,
+      outdated: outdatedReasons.length > 0,
+      outdatedReasons,
     };
   });
 }
@@ -585,6 +690,7 @@ async function restartMcpClientAsync({ clientId, dryRun = false } = {}) {
 
 module.exports = {
   SEAMLESS_GLOBAL_TRIGGER_RULE,
+  MCP_CONFIG_VERSION,
   RULE_FENCE_START,
   RULE_FENCE_END,
   getClientCatalog,

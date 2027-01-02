@@ -28,6 +28,7 @@
     "改图先对齐与冲突仲裁：接到模糊修改指令先对照 设计决策备忘.md 确认不可动前提再动手。优先级严格为：本地 <项目>/设计决策备忘.md / 用户本轮明确要求 > （若有）云端课程或小组空间及 activeOverrides > 云端公共标准库常规做法；常规项默认遵循并注明来源 citation。",
     "出图必实证验收（Prove-It-Works）：输出建筑建模、CAD 绘图脚本、空间排布或展板成果前，严禁仅口头宣告完成；必须核对本地 设计决策备忘.md、静默调用 get_compliance_checklist 自检并导出预览图/图层线宽检查输出实证。",
     "云端受控编辑：仅在用户明确要求更新云端共享资料时经由 MCP 修改，严格受账号角色权限约束，优先调用 patch_team_asset 局部补丁，严禁擅自更改云端目录或删除文件。",
+    "配置过时提醒：若调用 QUT-ARAG MCP 出现 401/认证失效/连接失败，或工具返回 mcpUpdateNotice 提示地址/密钥/规则已过时，请在回复末尾提醒用户打开「QUT-ARAG 桌面端 → MCP 接入」点击「重新导入重启」。",
   ].join("\n");
 
   let state = {
@@ -70,6 +71,7 @@
     detailSourceMode: false,
     patTokens: [],
     mcpClients: [],
+    mcpBannerDismissed: false,
     latestGeneratedToken: "",
     pinned: false,
     maximized: false,
@@ -853,6 +855,7 @@
     // Background async: local Skills, PAT tokens, MCP client scan
     Promise.all([refreshLocalSkills(), refreshPatTokens(), refreshMcpClients()]).then(() => {
       if (!state.user) return;
+      renderOutdatedMcpBanner();
       if (state.activeView === "mcp" || (state.activeView === "cloud" && state.activeLibraryTab === "skills")) {
         renderMainContent();
       }
@@ -1211,7 +1214,56 @@
       wireTreeFolders(teamHost);
     }
 
+    renderOutdatedMcpBanner();
     renderMainContent();
+  }
+
+  function renderOutdatedMcpBanner() {
+    const outdated = (state.mcpClients || []).filter((c) => Boolean(c.outdated));
+    const navMcp = $("navMcpSetup");
+    if (navMcp) {
+      let tag = navMcp.querySelector(".side-warn-tag");
+      if (outdated.length > 0) {
+        if (!tag) {
+          tag = document.createElement("span");
+          tag.className = "side-warn-tag";
+          navMcp.appendChild(tag);
+        }
+        tag.textContent = "已过时";
+      } else if (tag) {
+        tag.remove();
+      }
+    }
+
+    const banner = $("mcpOutdatedBanner");
+    if (!banner) return;
+    if (!outdated.length || state.mcpBannerDismissed) {
+      banner.style.display = "none";
+      banner.innerHTML = "";
+      return;
+    }
+    const names = outdated.map((c) => c.label).join("、");
+    const reasonSet = [...new Set(outdated.flatMap((c) => c.outdatedReasons || []))];
+    const reasonNote = reasonSet.length ? `（${reasonSet.join(" · ")}）` : "";
+    banner.style.display = "flex";
+    banner.innerHTML = `
+      <div class="outdated-strip-main">
+        <span class="outdated-strip-text" title="${esc(`${names} 已过时，需要重新导入重启${reasonNote}`)}">${esc(names)} 已过时，需要重新导入重启${esc(reasonNote)}</span>
+      </div>
+      <div class="outdated-strip-actions">
+        ${state.activeView !== "mcp" ? `<button type="button" id="btnBannerGoMcp" class="btn sm" style="height:24px;padding:0 10px;">去重新导入</button>` : ""}
+        <button type="button" id="btnBannerDismiss" class="btn ghost sm" style="height:24px;padding:0 6px;" title="本次会话暂不提示" aria-label="关闭提示">✕</button>
+      </div>
+    `;
+    $("btnBannerGoMcp")?.addEventListener("click", () => {
+      state.activeView = "mcp";
+      pushNavHistory({ view: "mcp", folder: state.currentFolder, tab: state.activeLibraryTab });
+      renderShell();
+    });
+    $("btnBannerDismiss")?.addEventListener("click", () => {
+      state.mcpBannerDismissed = true;
+      renderOutdatedMcpBanner();
+    });
   }
 
   function renderSettingsTopChrome(sectionLabel, statusText = "") {
@@ -2998,30 +3050,38 @@
 
       <div class="section-bar" style="margin-bottom:8px;">
         <span style="font-weight:600;font-size:14px;">客户端</span>
-        <span class="micro">自动签发令牌、写入无感触发规则并重启</span>
+        <span class="micro">优先沿用有效密钥，自动同步最新地址、触发规则并重启</span>
       </div>
       <div class="list-box" style="margin-bottom:16px;">
         ${(state.mcpClients || [])
           .slice()
-          .sort((a, b) => Number(b.installed) - Number(a.installed) || Number(b.detected) - Number(a.detected))
+          .sort((a, b) => Number(Boolean(b.outdated)) - Number(Boolean(a.outdated)) || Number(b.installed) - Number(a.installed) || Number(b.detected) - Number(a.detected))
           .map((c) => {
-            const stLabel = c.installed
+            const isOutdated = Boolean(c.outdated);
+            const stLabel = isOutdated
+              ? `<span class="badge warn">已过时</span>`
+              : c.installed
               ? `<span class="badge ok">已导入</span>`
               : c.detected
               ? `<span class="micro">已检测到</span>`
               : `<span class="micro">未检测到</span>`;
+            const btnLabel = isOutdated ? "重新导入重启" : c.installed ? "更新重启" : "导入重启";
+            const outdatedSub = isOutdated
+              ? `<div class="row-sub" style="color:var(--cc-warn);font-weight:500;">${esc(c.label)} 已过时，需要重新导入重启${c.outdatedReasons?.length ? `（${esc(c.outdatedReasons.join(" · "))}）` : ""}</div>`
+              : "";
             return `<div class="list-row" style="cursor:default;">
               <div class="row-main">
                 <div class="row-title">
                   <span>${esc(c.label)}</span>
                   <span class="micro mono">${c.format.toUpperCase()}</span>
                 </div>
+                ${outdatedSub}
                 <div class="row-sub mono" title="${esc(c.configPath)}">${esc(c.configPath)}</div>
               </div>
               <div class="row-right">
                 ${stLabel}
-                <button type="button" class="btn sm" data-install-mcp="${esc(c.id)}" title="一键写入 MCP 配置并自动重启该客户端">${c.installed ? "更新重启" : "导入重启"}</button>
-                ${c.installed ? `<button type="button" class="btn ghost sm" data-remove-mcp="${esc(c.id)}">移除</button>` : ""}
+                <button type="button" class="btn sm" data-install-mcp="${esc(c.id)}" title="${isOutdated ? `${esc(c.label)} 已过时，点击重新导入并重启恢复最新连接` : "一键写入 MCP 配置并自动重启该客户端"}">${btnLabel}</button>
+                ${c.installed || c.legacyInstalled ? `<button type="button" class="btn ghost sm" data-remove-mcp="${esc(c.id)}">移除</button>` : ""}
               </div>
             </div>`;
           })
@@ -3125,8 +3185,12 @@
           });
           if (res.token) state.latestGeneratedToken = res.token;
           await Promise.all([refreshMcpClients(), refreshPatTokens()]);
-          renderMainContent();
-          const ruleNote = res.ruleInstalled ? "（含无感触发规则）" : "";
+          renderShell();
+          const ruleNote = res.reusedToken
+            ? "（沿用原密钥，已同步最新规则）"
+            : res.ruleInstalled
+            ? "（含无感触发规则）"
+            : "";
           if (res.restarted) {
             showToast(`已导入${ruleNote}并自动重启 ${res.label}`);
           } else if (res.launched) {
@@ -3146,7 +3210,7 @@
         try {
           await api.uninstallMcpClient({ clientId });
           await refreshMcpClients();
-          renderMainContent();
+          renderShell();
           showToast("已从该客户端配置中移除 QUT-ARAG MCP");
         } catch (err) {
           showToast(err);

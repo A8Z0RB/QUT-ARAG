@@ -326,6 +326,29 @@ test("QUT-ARAG standalone server: auth, 3-role RBAC, course spaces, and 3-tier M
       false
     );
 
+    // (k) Outdated MCP config detection guides AI in conversation to prompt re-import & restart
+    const outdatedResp = await fetch(`${srv.baseUrl}/api/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${pat}`,
+        "Content-Type": "application/json",
+        "X-QUT-ARAG-Client-Ver": "2026.01.01",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "list_teams", arguments: {} } }),
+    });
+    const outdatedJson = await outdatedResp.json();
+    const outdatedBody = JSON.parse(outdatedJson.result.content[0].text);
+    assert.match(outdatedBody.mcpUpdateNotice || "", /重新导入重启/);
+
+    const badAuthResp = await fetch(`${srv.baseUrl}/api/mcp`, {
+      method: "POST",
+      headers: { Authorization: "Bearer qar_pat_revoked_or_invalid", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 22, method: "tools/list", params: {} }),
+    });
+    assert.equal(badAuthResp.status, 401);
+    const badAuthJson = await badAuthResp.json();
+    assert.match(badAuthJson.error.message, /重新导入重启/);
+
     // 5. Profile display name update, course member promote/remove, leave & delete space
     const profRes = await srv.req("POST", "/api/auth/profile", {
       token: stuToken,

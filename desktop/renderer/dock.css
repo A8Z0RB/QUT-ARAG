@@ -1698,6 +1698,43 @@ label.field-label {
   font-variant-numeric: tabular-nums;
 }
 
+.outdated-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 14px;
+  background: #FFF4CE;
+  border-bottom: 1px solid #EBD391;
+  color: #6B4700;
+  font-size: 12px;
+}
+.outdated-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.outdated-strip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.outdated-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.side-warn-tag {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--cc-warn);
+  flex-shrink: 0;
+}
+
 /* ---- Windows 11 Fluent Context Menu ---- */
 .ctx-menu {
   position: fixed;

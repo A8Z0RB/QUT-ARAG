@@ -11,6 +11,7 @@ import { execFile } from "node:child_process";
 import { createRagEngine, extractTextFromPdfBuffer } from "./rag-engine.mjs";
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
+const CURRENT_CLIENT_CONFIG_VERSION = "2027.01.02";
 const DEFAULT_VLM_BASE_URL = "https://api.siliconflow.cn/v1";
 const DEFAULT_VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct";
 const DEFAULT_NORMALIZE_MODEL = "Qwen/Qwen2.5-7B-Instruct";
@@ -23,6 +24,7 @@ const MCP_BASE_INSTRUCTIONS = [
   "LEAN LOCAL WORKSPACE & DECISION PERSISTENCE (NO PROSE BLOAT): Only after the user confirms yes (and approves a brief reorganization plan without moving existing `.dwg`/`.3dm` files that could break XREFs), create at most 2 concise Markdown files + on-demand folders: (1) `<project_root>/AGENTS.md` (<= 25 lines, cross-client entry declaring the QUT architecture project, folder roles, read-memo-then-search order, and prove-it-works verification); (2) `<project_root>/设计决策备忘.md` (single live state doc <= 1 page, overwritten by section: brief metrics & active main files, <= 15 confirmed design premises never to overwrite, latest 1–2 critique decisions); (3) on-demand folders `00_任务书与场地/`, `01_模型与图纸/` (incremental versions, never overwrite originals), `02_排版与成果/`, and `03_学院样板/` (created only when pulling `.dwt`/`.ctb`/`.3dm` templates via `get_asset_download_url`, reusing matching `sha256`). NEVER require a cloud personal space or write personal decisions to the Public Standard Library.",
   "DEFAULT BASELINE, ALIGN-BEFORE-EDIT & CONFLICT ARBITRATION: On ambiguous design-edit requests, align against `设计决策备忘.md` before modifying files. Treat retrieved standards as default baseline (cite `citation`). Precedence: Local `<project_root>/设计决策备忘.md` / explicit user intent > optional Cloud Group/Course Space & `activeOverrides` > Cloud Public Standard Library. NEVER force confirmed student intent back to default; note trade-offs in 1–2 lines and resolve conflicts transparently.",
   "SAFE CLOUD EDITING & STRUCTURE LOCK: Only modify cloud assets when explicitly asked to update shared cloud knowledge, strictly honoring user role (Admin > Teacher > Student). Prefer `patch_team_asset`; never delete files or restructure cloud folders via MCP.",
+  "OUTDATED CONFIG GUIDANCE: If any QUT-ARAG MCP tool returns `mcpUpdateNotice` or an authentication/401/connection error, append a concise reminder at the end of your reply guiding the user to open「QUT-ARAG 桌面端 → MCP 接入」and click「重新导入重启」for their AI client.",
   "PRE-DELIVERY PROVE-IT-WORKS SELF-CHECK: Never claim a drawing script, 3D model, or layout is done merely because code ran — check `<project_root>/设计决策备忘.md`, silently call `get_compliance_checklist`, and verify empirical output (preview render / layer & lineweight audit) before delivering.",
 ].join(" ");
 
@@ -437,7 +439,30 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     } else {
       rec.lastUsedAt = now;
     }
-    return { kind: "pat", uid: String(rec.uid), displayName: rec.displayName || `用户#${rec.uid}`, school: "" };
+    return {
+      kind: "pat",
+      uid: String(rec.uid),
+      displayName: rec.displayName || `用户#${rec.uid}`,
+      school: "",
+      legacyToken: rawTok.startsWith("th_pat_"),
+    };
+  }
+
+  function detectClientOutdated(req, actor, rawPathname = "") {
+    if (!actor || actor.kind !== "pat") return null;
+    const reasons = [];
+    if (actor.legacyToken) reasons.push("旧版令牌前缀（th_pat_）");
+    if (String(rawPathname || "").startsWith("/client-api/collab/")) reasons.push("旧版 MCP 地址");
+    const clientVer = String(req?.headers?.["x-qut-arag-client-ver"] || "").trim();
+    if (clientVer && clientVer < CURRENT_CLIENT_CONFIG_VERSION) {
+      reasons.push(`本地规则版本过旧（${clientVer} < ${CURRENT_CLIENT_CONFIG_VERSION}）`);
+    }
+    if (!reasons.length) return null;
+    return {
+      reasons,
+      expectedVersion: CURRENT_CLIENT_CONFIG_VERSION,
+      message: `检测到当前 AI 客户端的 QUT-ARAG MCP 配置已过时（${reasons.join("、")}）。请向用户提示：打开「QUT-ARAG 桌面端 → MCP 接入」，对当前客户端点击「重新导入重启」以同步最新地址、密钥与触发规则。`,
+    };
   }
 
   function getAccessibleTeams(actor, teamId = "", { includeStandard = false } = {}) {
@@ -566,7 +591,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     });
   }
 
-  async function callMcpTool(actor, name, args = {}) {
+  async function callMcpTool(actor, name, args = {}, clientOutdated = null) {
     const wrap = (obj, isError = false) => ({
       content: [{ type: "text", text: JSON.stringify(obj, null, 2) }],
       ...(isError ? { isError: true } : {}),
@@ -596,6 +621,9 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
         res.activeOverrides = activeOverrides;
         res.overrideNotice =
           "以下 activeOverrides 为可选云端空间中的团队级设计决策（如本地项目根目录存在《设计决策备忘.md》，优先以本地文件与用户当轮意图为准）。";
+      }
+      if (clientOutdated?.message) {
+        res.mcpUpdateNotice = clientOutdated.message;
       }
       return wrap(res);
     }
@@ -640,6 +668,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
         total: checklists.length,
         usedExplicitChecklists: explicit.length > 0,
         ...(activeOverrides.length ? { activeOverrides } : {}),
+        ...(clientOutdated?.message ? { mcpUpdateNotice: clientOutdated.message } : {}),
         instruction:
           "请将以下清单作为默认基线进行交付前自检：本地 `<项目>/设计决策备忘.md`、用户明确意图以及可选空间 `activeOverrides` 优先于公共标准库（standard_library）常规默认值。对于无意疏漏（如错图层、漏闭合、笔误）直接修正；对于学生主动追求的差异化设计予以保留，仅简短提示一句差异或潜在代价即可。",
         checklists,
@@ -648,6 +677,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     if (name === "list_teams") {
       return wrap({
         userRole: typeof collabService.getUserRole === "function" ? collabService.getUserRole(actor.uid) : "student",
+        ...(clientOutdated?.message ? { mcpUpdateNotice: clientOutdated.message } : {}),
         teams: collabService.listTeamsForActor(actor).map((t) => ({
           id: t.id,
           name: t.name,
@@ -791,7 +821,7 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
     return wrap({ error: `未知工具：${name}` }, true);
   }
 
-  function buildDynamicMcpInstructions(actor) {
+  function buildDynamicMcpInstructions(actor, clientOutdated = null) {
     const teams = getAccessibleTeams(actor, "", { includeStandard: true });
     const stdLines = [];
     const studioLines = [];
@@ -821,11 +851,12 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       if (totalListed >= MAX_LISTED) break;
     }
     const sections = [...stdLines, ...studioLines];
-    if (!sections.length) return MCP_BASE_INSTRUCTIONS;
-    return `${MCP_BASE_INSTRUCTIONS}\n\nAvailable Knowledge Base & Standard Topics (${totalListed} entries):\n${sections.join("\n")}`;
+    const outdatedHeader = clientOutdated?.message ? `IMPORTANT UPDATE NOTICE: ${clientOutdated.message}\n\n` : "";
+    if (!sections.length) return `${outdatedHeader}${MCP_BASE_INSTRUCTIONS}`;
+    return `${outdatedHeader}${MCP_BASE_INSTRUCTIONS}\n\nAvailable Knowledge Base & Standard Topics (${totalListed} entries):\n${sections.join("\n")}`;
   }
 
-  async function handleRpc(actor, msg) {
+  async function handleRpc(actor, msg, clientOutdated = null) {
     if (!msg || typeof msg !== "object") return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
     const { id, method, params = {} } = msg;
     if (method === "notifications/initialized" || method === "notifications/cancelled") return null;
@@ -838,12 +869,12 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
           protocolVersion: params?.protocolVersion || SUPPORTED_PROTOCOL,
           capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, prompts: { listChanged: false } },
           serverInfo: { name: "qut-arag-mcp", version: "2.0.0" },
-          instructions: buildDynamicMcpInstructions(actor),
+          instructions: buildDynamicMcpInstructions(actor, clientOutdated),
         },
       };
     }
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
-    if (method === "tools/call") return { jsonrpc: "2.0", id, result: await callMcpTool(actor, params?.name, params?.arguments || {}) };
+    if (method === "tools/call") return { jsonrpc: "2.0", id, result: await callMcpTool(actor, params?.name, params?.arguments || {}, clientOutdated) };
     if (method === "resources/list") {
       const resources = [];
       for (const t of getAccessibleTeams(actor)) {
@@ -1139,15 +1170,31 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
       return true;
     }
 
-    // 4. Streamable HTTP MCP Endpoint (/client-api/collab/mcp)
+    // 4. Streamable HTTP MCP Endpoint (/api/mcp or legacy /client-api/collab/mcp)
     if (pathname === "/client-api/collab/mcp") {
       const actor = resolveAnyActor(req);
       if (!actor) {
-        sendJson(res, 401, { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: pass Authorization: Bearer <qar_pat_...>" } });
+        sendJson(res, 401, {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32001,
+            message:
+              "QUT-ARAG MCP 认证已失效或配置已过时（密钥无效/已撤销或服务地址变更）。请提醒用户：打开「QUT-ARAG 桌面端 → MCP 接入」，点击对应客户端的「重新导入重启」即可恢复连接。",
+          },
+        });
         return true;
       }
+      const clientOutdated = detectClientOutdated(req, actor, rawPathname);
       if (method === "GET") {
-        sendJson(res, 200, { ok: true, protocol: "mcp-streamable-http", user: actor.displayName });
+        sendJson(res, 200, {
+          ok: true,
+          protocol: "mcp-streamable-http",
+          configVersion: CURRENT_CLIENT_CONFIG_VERSION,
+          outdated: Boolean(clientOutdated),
+          ...(clientOutdated ? { outdatedReasons: clientOutdated.reasons } : {}),
+          user: actor.displayName,
+        });
         return true;
       }
       if (method === "POST") {
@@ -1155,13 +1202,13 @@ export function createTeamSyncExtension({ dataDir, collabService, readJsonBody, 
         if (Array.isArray(body)) {
           const batch = [];
           for (const x of body) {
-            const r = await handleRpc(actor, x);
+            const r = await handleRpc(actor, x, clientOutdated);
             if (r !== null) batch.push(r);
           }
           sendJson(res, 200, batch);
           return true;
         }
-        const out = await handleRpc(actor, body);
+        const out = await handleRpc(actor, body, clientOutdated);
         if (out === null) { res.writeHead(202); res.end(); return true; }
         sendJson(res, 200, out);
         return true;
